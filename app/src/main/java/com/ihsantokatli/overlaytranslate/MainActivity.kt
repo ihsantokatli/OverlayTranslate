@@ -3,15 +3,11 @@ package com.ihsantokatli.overlaytranslate
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.ihsantokatli.overlaytranslate.ui.TranslatorDashboard
 import com.ihsantokatli.overlaytranslate.ui.theme.OverlayTranslateTheme
 
 class MainActivity : ComponentActivity() {
@@ -23,124 +19,10 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
+                    // Ekranı artık diğer dosyadan çağırıyoruz
                     TranslatorDashboard()
                 }
             }
         }
-    }
-}
-
-@Composable
-fun TranslatorDashboard() {
-    // Arayüzdeki değişkenlerin anlık durumları (State)
-    var isRunning by remember { mutableStateOf(false) }
-    var sourceLanguage by remember { mutableStateOf("İngilizce") }
-    var targetLanguage by remember { mutableStateOf("Türkçe") }
-
-    // Dropdown menülerin açık/kapalı durumunu tutan değişkenler eklendi
-    var sourceExpanded by remember { mutableStateOf(false) }
-    var targetExpanded by remember { mutableStateOf(false) }
-
-    // Göstermek istediğimiz dil listesi
-    val languages = listOf("İngilizce", "Türkçe", "Korece", "Japonca", "İspanyolca", "Rusça")
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(
-            text = "Ekranda Çeviri",
-            fontSize = 28.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(bottom = 32.dp)
-        )
-
-        // Dil Seçim Alanı (Dropdown Entegrasyonu)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Kaynak Dil Kutusu
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(text = "Kaynak Dil", modifier = Modifier.padding(bottom = 8.dp))
-                Box {
-                    Button(onClick = { sourceExpanded = true }) {
-                        Text(text = sourceLanguage)
-                    }
-                    DropdownMenu(
-                        expanded = sourceExpanded,
-                        onDismissRequest = { sourceExpanded = false }
-                    ) {
-                        languages.forEach { lang ->
-                            DropdownMenuItem(
-                                text = { Text(lang) },
-                                onClick = {
-                                    sourceLanguage = lang
-                                    sourceExpanded = false
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-
-            Text(text = "->", fontSize = 24.sp, modifier = Modifier.padding(horizontal = 8.dp))
-
-            // Hedef Dil Kutusu
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(text = "Hedef Dil", modifier = Modifier.padding(bottom = 8.dp))
-                Box {
-                    Button(onClick = { targetExpanded = true }) {
-                        Text(text = targetLanguage)
-                    }
-                    DropdownMenu(
-                        expanded = targetExpanded,
-                        onDismissRequest = { targetExpanded = false }
-                    ) {
-                        languages.forEach { lang ->
-                            DropdownMenuItem(
-                                text = { Text(lang) },
-                                onClick = {
-                                    targetLanguage = lang
-                                    targetExpanded = false
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(48.dp))
-
-        // Başlat / Durdur Butonu
-        Button(
-            onClick = {
-                isRunning = !isRunning
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(60.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-            )
-        ) {
-            Text(
-                text = if (isRunning) "Çeviriyi Durdur" else "Çeviriyi Başlat",
-                fontSize = 18.sp
-            )
-        }
-    }
-}
-
-@Preview(showBackground = true)
-@Composable
-fun DashboardPreview() {
-    OverlayTranslateTheme {
-        TranslatorDashboard()
     }
 }
