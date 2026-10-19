@@ -62,7 +62,7 @@ dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
 
     // 3. Çeviri Modülü: Google ML Kit - On-Device Translation (Bilal)
-    implementation("com.google.mlkit:translate:17.0.3")
+    implementation("com.google.mlkit:translate:17.0.2")
 
     // 4. Veritabanı Modülü: Room Database (Taha)
     val room_version = "2.6.1"
