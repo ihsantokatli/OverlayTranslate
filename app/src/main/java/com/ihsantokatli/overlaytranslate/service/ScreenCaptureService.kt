@@ -33,10 +33,10 @@ class ScreenCaptureService : Service() {
     private var imageReader: ImageReader? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
-    override fun onStop() {
-        releaseCaptureResources()
-        mediaProjection = null
-        stopSelf()
+        override fun onStop() {
+            releaseCaptureResources()
+            mediaProjection = null
+            stopSelf()
         }
     }
 
@@ -46,17 +46,17 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    val resultCode = intent?.getIntExtra(
-        EXTRA_RESULT_CODE,
-        Activity.RESULT_CANCELED
-    ) ?: Activity.RESULT_CANCELED
+        val resultCode = intent?.getIntExtra(
+            EXTRA_RESULT_CODE,
+            Activity.RESULT_CANCELED
+        ) ?: Activity.RESULT_CANCELED
 
-    val permissionData = getProjectionPermissionData(intent)
+        val permissionData = getProjectionPermissionData(intent)
 
-    if (resultCode != Activity.RESULT_OK || permissionData == null) {
-        stopSelf(startId)
-        return START_NOT_STICKY
-    }
+        if (resultCode != Activity.RESULT_OK || permissionData == null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -68,15 +68,15 @@ class ScreenCaptureService : Service() {
             startForeground(NOTIFICATION_ID, createNotification())
         }
 
-    val manager = getSystemService(MediaProjectionManager::class.java)
-    mediaProjection = manager.getMediaProjection(resultCode, permissionData)
-    mediaProjection?.registerCallback(
-        projectionCallback,
-        Handler(Looper.getMainLooper())
-    )
-    startScreenCapture()
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        mediaProjection = manager.getMediaProjection(resultCode, permissionData)
+        mediaProjection?.registerCallback(
+            projectionCallback,
+            Handler(Looper.getMainLooper())
+        )
+        startScreenCapture()
 
-    return START_NOT_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -84,22 +84,22 @@ class ScreenCaptureService : Service() {
     override fun onDestroy() {
         releaseCaptureResources()
         mediaProjection?.let { projection ->
-        projection.unregisterCallback(projectionCallback)
-        projection.stop()
-    }
-    mediaProjection = null
-    super.onDestroy()
+            projection.unregisterCallback(projectionCallback)
+            projection.stop()
+        }
+        mediaProjection = null
+        super.onDestroy()
     }
 
     @Suppress("DEPRECATION")
-    private fun getProjectionPermissionData(serviceIntent: Intent?): Intent? {  
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        serviceIntent?.getParcelableExtra(
-            EXTRA_PERMISSION_DATA,
-            Intent::class.java
-        )
-    } else {
-        serviceIntent?.getParcelableExtra(EXTRA_PERMISSION_DATA)
+    private fun getProjectionPermissionData(serviceIntent: Intent?): Intent? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            serviceIntent?.getParcelableExtra(
+                EXTRA_PERMISSION_DATA,
+                Intent::class.java
+            )
+        } else {
+            serviceIntent?.getParcelableExtra(EXTRA_PERMISSION_DATA)
         }
     }
 
@@ -126,6 +126,7 @@ class ScreenCaptureService : Service() {
             .setOngoing(true)
             .build()
     }
+
     private fun startScreenCapture() {
         val projection = mediaProjection ?: return
         val metrics = resources.displayMetrics
@@ -138,24 +139,24 @@ class ScreenCaptureService : Service() {
             height,
             PixelFormat.RGBA_8888,
             2
-    ).apply {
-        setOnImageAvailableListener({ imageReader ->
-            imageReader.acquireLatestImage()?.close()
-        }, Handler(Looper.getMainLooper()))
-    }
+        ).apply {
+            setOnImageAvailableListener({ imageReader ->
+                imageReader.acquireLatestImage()?.close()
+            }, Handler(Looper.getMainLooper()))
+        }
 
-    imageReader = reader
-    virtualDisplay = projection.createVirtualDisplay(
-        "OverlayTranslateScreenCapture",
-        width,
-        height,
-        densityDpi,
-        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-        reader.surface,
-        null,
-        Handler(Looper.getMainLooper())
-    )
-}
+        imageReader = reader
+        virtualDisplay = projection.createVirtualDisplay(
+            "OverlayTranslateScreenCapture",
+            width,
+            height,
+            densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            Handler(Looper.getMainLooper())
+        )
+    }
 
     private fun releaseCaptureResources() {
         virtualDisplay?.release()

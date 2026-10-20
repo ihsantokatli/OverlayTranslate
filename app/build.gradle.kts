@@ -1,6 +1,9 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    // Sürümler kök build.gradle.kts içinde tanımlı (apply false)
+    id("com.google.devtools.ksp")
+    id("com.google.dagger.hilt.android")
 }
 
 android {
@@ -64,10 +67,12 @@ dependencies {
     // 3. Çeviri Modülü: Google ML Kit - On-Device Translation (Bilal)
     implementation("com.google.mlkit:translate:17.0.2")
 
-    // 4. Veritabanı Modülü: Room Database (Taha)
-    val room_version = "2.6.1"
-    implementation("androidx.room:room-runtime:$room_version")
-    implementation("androidx.room:room-ktx:$room_version")
-    // Uyarı: Room için dosyanın en üstündeki plugins { ... } kısmına id("kotlin-kapt") eklemeyi unutma!
-    // kapt("androidx.room:room-compiler:$room_version") // Kapt plugin'ini ekledikten sonra bu satırı açabilirsin.
+    val roomVersion = "2.7.2"
+    implementation("androidx.room:room-runtime:$roomVersion")
+    implementation("androidx.room:room-ktx:$roomVersion")
+    ksp("androidx.room:room-compiler:$roomVersion")
+
+    val hiltVersion = "2.60.1"
+    implementation("com.google.dagger:hilt-android:$hiltVersion")
+    ksp("com.google.dagger:hilt-android-compiler:$hiltVersion")
 }
