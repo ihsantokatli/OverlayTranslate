@@ -10,6 +10,14 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ihsantokatli.overlaytranslate.ui.theme.OverlayTranslateTheme
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import com.ihsantokatli.overlaytranslate.service.ScreenCaptureService
 
 @Composable
 fun TranslatorDashboard() {
@@ -24,6 +32,27 @@ fun TranslatorDashboard() {
 
     // Göstermek istediğimiz dil listesi
     val languages = listOf("İngilizce", "Türkçe", "Korece", "Japonca", "İspanyolca", "Rusça")
+
+    val context = LocalContext.current
+    val projectionManager = context.getSystemService(
+        Context.MEDIA_PROJECTION_SERVICE
+    ) as MediaProjectionManager
+
+    val capturePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val permissionData = result.data
+
+        if (result.resultCode == Activity.RESULT_OK && permissionData != null) {
+            val serviceIntent = Intent(context, ScreenCaptureService::class.java).apply {
+                putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(ScreenCaptureService.EXTRA_PERMISSION_DATA, permissionData)
+            }
+
+            context.startForegroundService(serviceIntent)
+            isRunning = true
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -101,7 +130,11 @@ fun TranslatorDashboard() {
         // Başlat / Durdur Butonu
         Button(
             onClick = {
-                isRunning = !isRunning
+                if (!isRunning) {
+                    capturePermissionLauncher.launch(
+                        projectionManager.createScreenCaptureIntent()
+                    )
+                }
             },
             modifier = Modifier
                 .fillMaxWidth()
