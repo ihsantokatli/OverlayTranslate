@@ -128,17 +128,21 @@ class ScreenCaptureService : Service() {
             Handler(Looper.getMainLooper())
         )
 
-        // OCR yöneticisini yakalama başlamadan önce hazırla
-        ocrManager = OcrManager()
-
-        // Overlay çizim yöneticisini hazırla (applicationContext ile, sızıntı olmasın)
-        overlayManager = OverlayManager(applicationContext)
-
-        // Çeviri yöneticini intent'ten gelen dillerle kur (yoksa İngilizce -> Türkçe)
+        // Intent'ten gelen dilleri oku (yoksa İngilizce -> Türkçe)
         val sourceLang = intent?.getStringExtra(EXTRA_SOURCE_LANGUAGE)
             ?: TranslateLanguage.ENGLISH
         val targetLang = intent?.getStringExtra(EXTRA_TARGET_LANGUAGE)
             ?: TranslateLanguage.TURKISH
+
+        // OCR yöneticisini hazırla ve kaynak alfabeye göre doğru recognizer'ı seç
+        // (Korece -> Kore, Japonca -> Japonca, aksi halde Latin)
+        ocrManager = OcrManager()
+        ocrManager.setLanguage(sourceLang)
+
+        // Overlay çizim yöneticisini hazırla (applicationContext ile, sızıntı olmasın)
+        overlayManager = OverlayManager(applicationContext)
+
+        // Çeviri yöneticisini aynı yönle kur
         translationManager = TranslationManager(sourceLang, targetLang)
 
         // Çeviri modelini arka planda indir; hazır olana kadar çevrilemez.

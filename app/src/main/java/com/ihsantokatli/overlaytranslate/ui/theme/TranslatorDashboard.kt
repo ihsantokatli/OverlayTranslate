@@ -171,8 +171,18 @@ fun TranslatorDashboard() {
                         onDismissRequest = { sourceExpanded = false }
                     ) {
                         languages.forEach { lang ->
+                            // ML Kit text recognition Kiril alfabesini (Rusça) desteklemiyor,
+                            // bu yüzden Rusça'yı KAYNAK olarak seçemiyoruz. (Hedef olarak
+                            // kullanılabilir, çünkü çeviri tarafı Kiril'i destekler.)
+                            val supported = lang != "Rusça"
                             DropdownMenuItem(
-                                text = { Text(lang) },
+                                text = {
+                                    Text(
+                                        text = if (supported) lang
+                                        else "$lang (OCR desteklenmiyor)"
+                                    )
+                                },
+                                enabled = supported,
                                 onClick = {
                                     sourceLanguage = lang
                                     sourceExpanded = false
