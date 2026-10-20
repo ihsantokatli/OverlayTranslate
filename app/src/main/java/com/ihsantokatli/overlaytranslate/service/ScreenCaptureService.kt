@@ -39,6 +39,8 @@ class ScreenCaptureService : Service() {
         private const val CHANNEL_ID = "screen_capture_channel"
         private const val NOTIFICATION_ID = 1001
         private const val FRAME_INTERVAL_MS = 1000L
+        // shownTranslations kümesinin üst sınırı; aşılırsa komple temizlenir.
+        private const val MAX_SHOWN_ENTRIES = 200
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_PERMISSION_DATA = "permissionData"
     }
@@ -61,6 +63,20 @@ class ScreenCaptureService : Service() {
 
     // Son işlemenin yapıldığı an (throttle için)
     private var lastRun = 0L
+
+    // Geri besleme döngüsünü kesmek için: ekrana bastığımız çeviri metinleri.
+    // MediaProjection overlay'i de yakaladığı için aynı metni sonraki karede OCR
+    // tekrar okur ve sonsuz çeviri döngüsüne girer. Okunan originalText bu kümede
+    // varsa o entity ele alınır, çevrilmez.
+    //
+    // Bu çözümün sınırları:
+    //  - Sadece birebir aynı metni yakalar; ekran kaydığında (kaydırma vb.) eski
+    //    çeviriler kalabilir ve içerik değişiminde overlay tazelenmeyebilir.
+    //  - Küme sınırsız büyüyebilir, bu yüzden MAX_SHOWN_ENTRIES aşılırsa komple temizlenir
+    //    (temizlik sonrası ilk karede döngü kısa süre geri gelebilir).
+    // TODO (daha sağlam çözüm): Yakalamadan önce overlay view'ı kısa süre INVISIBLE
+    // yapıp kare alındıktan sonra geri açmak. Bu sayede OCR kendi yazısını hiç görmez.
+    private val shownTranslations = mutableSetOf<String>()
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -249,7 +265,7 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    /** Yakalanan kare üzerinde OCR çalıştırır, sonuçları çevirir ve loglar. */
+    /** Yakalanan kare üzerinde OCR çalıştırır, sonuçları çevirir, çizer ve loglar. */
     private fun processFrame(bitmap: Bitmap) {
         ocrManager.recognize(
             bitmap,
@@ -259,20 +275,43 @@ class ScreenCaptureService : Service() {
                     Log.d("OCR", "${entity.originalText} -> ${entity.boundingBox}")
                 }
 
-                // Her entity'yi çevir, sonucu translatedText alanına yaz ve logla.
-                scope.launch {
-                    val translated = entities.map { e ->
-                        val t = runCatching {
-                            translationManager.translate(e.originalText)
-                        }.getOrNull()
-                        val updated = e.copy(translatedText = t)
-                        Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
-                        updated
+                // Geri besleme döngüsünü kes: daha önce ekrana bastığımız çeviri
+                // metinlerini (kendimizin yazdığı) OCR tekrar okuyorsa ele.
+                val fresh = entities.filter {
+                    it.originalText.trim() !in shownTranslations
+                }
+
+                // Hiç taze metin yoksa ekran değişmemiştir; mevcut overlay'i
+                // olduğu gibi bırak, yeniden çizme.
+                if (fresh.isNotEmpty()) {
+                    // Her taze entity'yi çevir, sonucu translatedText alanına yaz ve logla.
+                    scope.launch {
+                        val translated = fresh.map { e ->
+                            val t = runCatching {
+                                translationManager.translate(e.originalText)
+                            }.getOrNull()
+                            val updated = e.copy(translatedText = t)
+                            Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
+                            updated
+                        }
+
+                        // Bastığımız çeviri metinlerini kümeye ekle ki sonraki
+                        // karede OCR aynı metni okursa elelim.
+                        translated.forEach { e ->
+                            e.translatedText?.trim()?.let { shownTranslations.add(it) }
+                        }
+                        // Kümenin sınırsız büyümesini engelle.
+                        if (shownTranslations.size > MAX_SHOWN_ENTRIES) {
+                            shownTranslations.clear()
+                        }
+
+                        // Çevirileri orijinal metnin koordinatları üzerine çiz
+                        overlayManager.showTranslations(translated)
+
+                        bitmap.recycle()
+                        isProcessing = false
                     }
-
-                    // Çevirileri orijinal metnin koordinatları üzerine çiz
-                    overlayManager.showTranslations(translated)
-
+                } else {
                     bitmap.recycle()
                     isProcessing = false
                 }
