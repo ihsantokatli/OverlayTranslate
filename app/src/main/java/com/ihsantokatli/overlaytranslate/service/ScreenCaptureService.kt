@@ -14,19 +14,43 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
+import android.util.Log
+import com.ihsantokatli.overlaytranslate.ocr.OcrManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 
 class ScreenCaptureService : Service() {
 
     companion object {
+        private const val TAG = "ScreenCaptureService"
         private const val CHANNEL_ID = "screen_capture_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val FRAME_INTERVAL_MS = 1000L
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_PERMISSION_DATA = "permissionData"
     }
+
+    // Servis ömrü boyunca yaşayan coroutine kapsamı (hata izolasyonu için SupervisorJob)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    // Ekran karesi üzerindeki metinleri tanıyan ML Kit yöneticisi
+    private lateinit var ocrManager: OcrManager
+
+    // Bir kare işlenirken true olur; yeni karelerin üst üste işlenmesini engeller
+    @Volatile
+    private var isProcessing = false
+
+    // Son işlemenin yapıldığı an (throttle için)
+    private var lastRun = 0L
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -74,6 +98,10 @@ class ScreenCaptureService : Service() {
             projectionCallback,
             Handler(Looper.getMainLooper())
         )
+
+        // OCR yöneticisini yakalama başlamadan önce hazırla
+        ocrManager = OcrManager()
+
         startScreenCapture()
 
         return START_NOT_STICKY
@@ -88,6 +116,13 @@ class ScreenCaptureService : Service() {
             projection.stop()
         }
         mediaProjection = null
+
+        // Coroutine kapsamını ve OCR kaynaklarını serbest bırak
+        scope.cancel()
+        if (::ocrManager.isInitialized) {
+            ocrManager.close()
+        }
+
         super.onDestroy()
     }
 
@@ -140,8 +175,34 @@ class ScreenCaptureService : Service() {
             PixelFormat.RGBA_8888,
             2
         ).apply {
-            setOnImageAvailableListener({ imageReader ->
-                imageReader.acquireLatestImage()?.close()
+            setOnImageAvailableListener({ reader ->
+                val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+
+                // Throttle: iş devam ediyor ya da çok erken bir kare ise boşver.
+                val now = SystemClock.elapsedRealtime()
+                if (isProcessing || now - lastRun < FRAME_INTERVAL_MS) {
+                    image.close()
+                    return@setOnImageAvailableListener
+                }
+
+                isProcessing = true
+                lastRun = now
+
+                // Bitmap'e çevir. image.close() her durumda çağrılmalı.
+                val bitmap = try {
+                    image.toBitmap()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Kare Bitmap'e çevrilemedi", e)
+                    null
+                } finally {
+                    image.close()
+                }
+
+                if (bitmap != null) {
+                    processFrame(bitmap)
+                } else {
+                    isProcessing = false
+                }
             }, Handler(Looper.getMainLooper()))
         }
 
@@ -156,6 +217,52 @@ class ScreenCaptureService : Service() {
             null,
             Handler(Looper.getMainLooper())
         )
+    }
+
+    /** Yakalanan kare üzerinde OCR çalıştırır ve sonuçları loglar. */
+    private fun processFrame(bitmap: Bitmap) {
+        ocrManager.recognize(
+            bitmap,
+            rotation = 0,
+            onSuccess = { entities ->
+                entities.forEach { entity ->
+                    Log.d("OCR", "${entity.originalText} -> ${entity.boundingBox}")
+                }
+                bitmap.recycle()
+                isProcessing = false
+            },
+            onFailure = { exception ->
+                Log.e("OCR", "OCR hatası", exception)
+                bitmap.recycle()
+                isProcessing = false
+            }
+        )
+    }
+
+    /**
+     * Image'i Bitmap'e çevirir. ImageReader genelde satır dolgusu (row padding) içeren
+     * buffer'lar döndürür; doğrudan copyPixelsFromBuffer kullanılırsa renkler kayar.
+     * Bu yüzden önce dolgulu bir Bitmap oluşturulup sonra kırpılır.
+     */
+    private fun Image.toBitmap(): Bitmap {
+        val plane = planes[0]
+        val buffer = plane.buffer
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val rowPadding = rowStride - pixelStride * width
+
+        // Satır dolgusunu da içerecek şekilde genişletilmiş bitmap
+        val padded = Bitmap.createBitmap(
+            width + rowPadding / pixelStride,
+            height,
+            Bitmap.Config.ARGB_8888
+        )
+        padded.copyPixelsFromBuffer(buffer)
+
+        // Sadece gerçek görüntü alanını al (kırp)
+        return Bitmap.createBitmap(padded, 0, 0, width, height).also {
+            if (it !== padded) padded.recycle()
+        }
     }
 
     private fun releaseCaptureResources() {
