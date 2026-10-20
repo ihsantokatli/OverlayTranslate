@@ -1,23 +1,44 @@
 package com.ihsantokatli.overlaytranslate.ui
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.ihsantokatli.overlaytranslate.ui.theme.OverlayTranslateTheme
-import android.app.Activity
-import android.content.Context
-import android.content.Intent
-import android.media.projection.MediaProjectionManager
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import com.google.mlkit.nl.translate.TranslateLanguage
 import com.ihsantokatli.overlaytranslate.service.ScreenCaptureService
+import com.ihsantokatli.overlaytranslate.ui.theme.OverlayTranslateTheme
+
+/**
+ * Arayüzdeki Türkçe dil etiketlerini ML Kit dil kodlarına çevirir.
+ * Kaynak veya hedef dil olarak kullanılır.
+ */
+private fun languageCodeOf(label: String): String = when (label) {
+    "İngilizce" -> TranslateLanguage.ENGLISH
+    "Türkçe" -> TranslateLanguage.TURKISH
+    "Korece" -> TranslateLanguage.KOREAN
+    "Japonca" -> TranslateLanguage.JAPANESE
+    "İspanyolca" -> TranslateLanguage.SPANISH
+    "Rusça" -> TranslateLanguage.RUSSIAN
+    else -> TranslateLanguage.ENGLISH
+}
 
 @Composable
 fun TranslatorDashboard() {
@@ -38,6 +59,7 @@ fun TranslatorDashboard() {
         Context.MEDIA_PROJECTION_SERVICE
     ) as MediaProjectionManager
 
+    // Ekran yakalama izni sonucu: servisi başlat
     val capturePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -47,11 +69,74 @@ fun TranslatorDashboard() {
             val serviceIntent = Intent(context, ScreenCaptureService::class.java).apply {
                 putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(ScreenCaptureService.EXTRA_PERMISSION_DATA, permissionData)
+                // Seçilen dilleri servise ilet
+                putExtra(
+                    ScreenCaptureService.EXTRA_SOURCE_LANGUAGE,
+                    languageCodeOf(sourceLanguage)
+                )
+                putExtra(
+                    ScreenCaptureService.EXTRA_TARGET_LANGUAGE,
+                    languageCodeOf(targetLanguage)
+                )
             }
 
             context.startForegroundService(serviceIntent)
             isRunning = true
         }
+    }
+
+    // Overlay izni geri dönünce ekran yakalama isteğini başlat
+    val overlayPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        // Ayarlardan dönünce tekrar başlatmayı dene
+        if (Settings.canDrawOverlays(context)) {
+            capturePermissionLauncher.launch(
+                projectionManager.createScreenCaptureIntent()
+            )
+        }
+    }
+
+    // Android 13+ bildirim izni sonucu: akışa devam et
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        // İzin verilse de verilmesin akışa devam et: MediaProjection servisi
+        // bildirimsiz de çalışabilir, ama verilirse sorunsuz olur.
+        // (startCapture çağırmıyoruz; izin reddedilirse tekrar tekrar sormasın.)
+        capturePermissionLauncher.launch(
+            projectionManager.createScreenCaptureIntent()
+        )
+    }
+
+    // Ekran yakalama akışını başlat: önce overlay iznini, sonra bildirim iznini,
+    // en sonda ekran yakalama iznini kontrol eder.
+    fun startCapture() {
+        // 1. Overlay (diğer uygulamaların üzerinde çizim) izni zorunlu
+        if (!Settings.canDrawOverlays(context)) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+            overlayPermissionLauncher.launch(intent)
+            return
+        }
+
+        // 2. Android 13+ için bildirim izni iste
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+
+        // 3. Ekran yakalama izni iste
+        capturePermissionLauncher.launch(
+            projectionManager.createScreenCaptureIntent()
+        )
     }
 
     Column(
@@ -131,9 +216,13 @@ fun TranslatorDashboard() {
         Button(
             onClick = {
                 if (!isRunning) {
-                    capturePermissionLauncher.launch(
-                        projectionManager.createScreenCaptureIntent()
+                    startCapture()
+                } else {
+                    // Servisi durdur ve arayüz durumunu güncelle
+                    context.stopService(
+                        Intent(context, ScreenCaptureService::class.java)
                     )
+                    isRunning = false
                 }
             },
             modifier = Modifier

@@ -43,6 +43,9 @@ class ScreenCaptureService : Service() {
         private const val MAX_SHOWN_ENTRIES = 200
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_PERMISSION_DATA = "permissionData"
+        // Dil extra anahtarları (Dashboard'dan gelir)
+        const val EXTRA_SOURCE_LANGUAGE = "sourceLanguage"
+        const val EXTRA_TARGET_LANGUAGE = "targetLanguage"
     }
 
     // Servis ömrü boyunca yaşayan coroutine kapsamı (hata izolasyonu için SupervisorJob)
@@ -131,11 +134,13 @@ class ScreenCaptureService : Service() {
         // Overlay çizim yöneticisini hazırla (applicationContext ile, sızıntı olmasın)
         overlayManager = OverlayManager(applicationContext)
 
-        // Çeviri yöneticisini varsayılan yönle (İngilizce -> Türkçe) hazırla
-        translationManager = TranslationManager(
-            TranslateLanguage.ENGLISH,
-            TranslateLanguage.TURKISH
-        )
+        // Çeviri yöneticini intent'ten gelen dillerle kur (yoksa İngilizce -> Türkçe)
+        val sourceLang = intent?.getStringExtra(EXTRA_SOURCE_LANGUAGE)
+            ?: TranslateLanguage.ENGLISH
+        val targetLang = intent?.getStringExtra(EXTRA_TARGET_LANGUAGE)
+            ?: TranslateLanguage.TURKISH
+        translationManager = TranslationManager(sourceLang, targetLang)
+
         // Çeviri modelini arka planda indir; hazır olana kadar çevrilemez.
         scope.launch {
             runCatching { translationManager.downloadModelIfNeeded() }
