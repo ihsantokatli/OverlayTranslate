@@ -22,11 +22,14 @@ import android.hardware.display.VirtualDisplay
 import android.media.Image
 import android.media.ImageReader
 import android.util.Log
+import com.google.mlkit.nl.translate.TranslateLanguage
 import com.ihsantokatli.overlaytranslate.ocr.OcrManager
+import com.ihsantokatli.overlaytranslate.translation.TranslationManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class ScreenCaptureService : Service() {
 
@@ -44,6 +47,9 @@ class ScreenCaptureService : Service() {
 
     // Ekran karesi üzerindeki metinleri tanıyan ML Kit yöneticisi
     private lateinit var ocrManager: OcrManager
+
+    // Metinleri çeviren ML Kit yöneticisi (İngilizce -> Türkçe varsayılan)
+    private lateinit var translationManager: TranslationManager
 
     // Bir kare işlenirken true olur; yeni karelerin üst üste işlenmesini engeller
     @Volatile
@@ -102,6 +108,17 @@ class ScreenCaptureService : Service() {
         // OCR yöneticisini yakalama başlamadan önce hazırla
         ocrManager = OcrManager()
 
+        // Çeviri yöneticisini varsayılan yönle (İngilizce -> Türkçe) hazırla
+        translationManager = TranslationManager(
+            TranslateLanguage.ENGLISH,
+            TranslateLanguage.TURKISH
+        )
+        // Çeviri modelini arka planda indir; hazır olana kadar çevrilemez.
+        scope.launch {
+            runCatching { translationManager.downloadModelIfNeeded() }
+                .onFailure { e -> Log.e(TAG, "Çeviri modeli indirilemedi", e) }
+        }
+
         startScreenCapture()
 
         return START_NOT_STICKY
@@ -117,10 +134,13 @@ class ScreenCaptureService : Service() {
         }
         mediaProjection = null
 
-        // Coroutine kapsamını ve OCR kaynaklarını serbest bırak
+        // Coroutine kapsamını ve OCR/çeviri kaynaklarını serbest bırak
         scope.cancel()
         if (::ocrManager.isInitialized) {
             ocrManager.close()
+        }
+        if (::translationManager.isInitialized) {
+            translationManager.close()
         }
 
         super.onDestroy()
@@ -219,7 +239,7 @@ class ScreenCaptureService : Service() {
         )
     }
 
-    /** Yakalanan kare üzerinde OCR çalıştırır ve sonuçları loglar. */
+    /** Yakalanan kare üzerinde OCR çalıştırır, sonuçları çevirir ve loglar. */
     private fun processFrame(bitmap: Bitmap) {
         ocrManager.recognize(
             bitmap,
@@ -228,8 +248,22 @@ class ScreenCaptureService : Service() {
                 entities.forEach { entity ->
                     Log.d("OCR", "${entity.originalText} -> ${entity.boundingBox}")
                 }
-                bitmap.recycle()
-                isProcessing = false
+
+                // Her entity'yi çevir, sonucu translatedText alanına yaz ve logla.
+                scope.launch {
+                    entities.map { e ->
+                        val t = runCatching {
+                            translationManager.translate(e.originalText)
+                        }.getOrNull()
+                        val updated = e.copy(translatedText = t)
+                        Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
+                        updated
+                    }
+                    // Dönen liste Adım 4'te overlay'e çizilecek.
+
+                    bitmap.recycle()
+                    isProcessing = false
+                }
             },
             onFailure = { exception ->
                 Log.e("OCR", "OCR hatası", exception)

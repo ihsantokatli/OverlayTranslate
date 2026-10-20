@@ -5,6 +5,7 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -18,9 +19,10 @@ class TranslationManager(
     private var targetLanguage: String = TranslateLanguage.TURKISH
 ) {
 
-    // Çevrilen metinleri saklayan HashMap önbelleği (Cache)
+    // Çevrilen metinleri saklayan önbellek (Cache).
     // Aynı metin tekrar istendiğinde gereksiz model çağrısını önler ve performansı artırır.
-    private val translationCache = HashMap<String, String>()
+    // Eşzamanlı erişim olabileceği için ConcurrentHashMap kullanılıyor.
+    private val translationCache = ConcurrentHashMap<String, String>()
 
     // ML Kit Çevirici nesnesi
     private var translator: Translator
