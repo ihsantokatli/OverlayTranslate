@@ -24,6 +24,7 @@ import android.media.ImageReader
 import android.util.Log
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.ihsantokatli.overlaytranslate.ocr.OcrManager
+import com.ihsantokatli.overlaytranslate.overlay.OverlayManager
 import com.ihsantokatli.overlaytranslate.translation.TranslationManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +51,9 @@ class ScreenCaptureService : Service() {
 
     // Metinleri çeviren ML Kit yöneticisi (İngilizce -> Türkçe varsayılan)
     private lateinit var translationManager: TranslationManager
+
+    // Çevirileri ekranın üzerine çizen overlay yöneticisi
+    private lateinit var overlayManager: OverlayManager
 
     // Bir kare işlenirken true olur; yeni karelerin üst üste işlenmesini engeller
     @Volatile
@@ -108,6 +112,9 @@ class ScreenCaptureService : Service() {
         // OCR yöneticisini yakalama başlamadan önce hazırla
         ocrManager = OcrManager()
 
+        // Overlay çizim yöneticisini hazırla (applicationContext ile, sızıntı olmasın)
+        overlayManager = OverlayManager(applicationContext)
+
         // Çeviri yöneticisini varsayılan yönle (İngilizce -> Türkçe) hazırla
         translationManager = TranslationManager(
             TranslateLanguage.ENGLISH,
@@ -134,13 +141,16 @@ class ScreenCaptureService : Service() {
         }
         mediaProjection = null
 
-        // Coroutine kapsamını ve OCR/çeviri kaynaklarını serbest bırak
+        // Coroutine kapsamını ve OCR/çeviri/overlay kaynaklarını serbest bırak
         scope.cancel()
         if (::ocrManager.isInitialized) {
             ocrManager.close()
         }
         if (::translationManager.isInitialized) {
             translationManager.close()
+        }
+        if (::overlayManager.isInitialized) {
+            overlayManager.hideOverlay()
         }
 
         super.onDestroy()
@@ -251,7 +261,7 @@ class ScreenCaptureService : Service() {
 
                 // Her entity'yi çevir, sonucu translatedText alanına yaz ve logla.
                 scope.launch {
-                    entities.map { e ->
+                    val translated = entities.map { e ->
                         val t = runCatching {
                             translationManager.translate(e.originalText)
                         }.getOrNull()
@@ -259,7 +269,9 @@ class ScreenCaptureService : Service() {
                         Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
                         updated
                     }
-                    // Dönen liste Adım 4'te overlay'e çizilecek.
+
+                    // Çevirileri orijinal metnin koordinatları üzerine çiz
+                    overlayManager.showTranslations(translated)
 
                     bitmap.recycle()
                     isProcessing = false
