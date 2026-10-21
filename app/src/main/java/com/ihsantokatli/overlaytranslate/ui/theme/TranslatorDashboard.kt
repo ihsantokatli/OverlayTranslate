@@ -224,8 +224,18 @@ fun TranslatorDashboard() {
 
         Spacer(modifier = Modifier.height(48.dp))
 
+        // Kaynak ve hedef dil aynıysa çevirinin anlamı yok; başlatmayı engelle.
+        if (sourceLanguage == targetLanguage) {
+            Text(
+                text = "Kaynak ve hedef dil aynı olamaz",
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(bottom = 16.dp)
+            )
+        }
+
         // Başlat / Durdur Butonu
         Button(
+            enabled = sourceLanguage != targetLanguage,
             onClick = {
                 if (!isRunning) {
                     startCapture()
