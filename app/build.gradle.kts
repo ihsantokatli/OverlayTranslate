@@ -59,15 +59,11 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")
 
     // 2. OCR Modülü: Google ML Kit - Text Recognition (Ekrem)
+    //    Latin (varsayılan) + Korece + Japonca script desteği için
     implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.mlkit:text-recognition-korean:16.0.1")
+    implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
 
     // 3. Çeviri Modülü: Google ML Kit - On-Device Translation (Bilal)
     implementation("com.google.mlkit:translate:17.0.2")
-
-    // 4. Veritabanı Modülü: Room Database (Taha)
-    val room_version = "2.6.1"
-    implementation("androidx.room:room-runtime:$room_version")
-    implementation("androidx.room:room-ktx:$room_version")
-    // Uyarı: Room için dosyanın en üstündeki plugins { ... } kısmına id("kotlin-kapt") eklemeyi unutma!
-    // kapt("androidx.room:room-compiler:$room_version") // Kapt plugin'ini ekledikten sonra bu satırı açabilirsin.
 }
