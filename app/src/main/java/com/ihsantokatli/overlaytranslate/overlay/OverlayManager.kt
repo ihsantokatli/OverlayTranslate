@@ -153,6 +153,18 @@ class OverlayManager(private val context: Context) {
     }
 
     /**
+     * Overlay'i geçici olarak gizler veya gösterir. View'ı kaldırıp eklemek yerine
+     * sadece `visibility` değiştirilir; böylece titreme ve yeniden kurma maliyeti yoktur.
+     * Temiz yakalama (değişiklik algınca gizle-OCR-geri aç) akışında kullanılır.
+     */
+    fun setVisible(visible: Boolean) {
+        val view = overlayView ?: return
+        view.post {
+            view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        }
+    }
+
+    /**
      * Ekranda aktif olan overlay görünümünü kaldırır.
      */
     fun hideOverlay() {
