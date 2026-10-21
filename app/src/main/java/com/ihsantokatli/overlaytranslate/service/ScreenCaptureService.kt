@@ -30,6 +30,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 class ScreenCaptureService : Service() {
@@ -46,6 +48,13 @@ class ScreenCaptureService : Service() {
         // Dil extra anahtarları (Dashboard'dan gelir)
         const val EXTRA_SOURCE_LANGUAGE = "sourceLanguage"
         const val EXTRA_TARGET_LANGUAGE = "targetLanguage"
+
+        // Servisin çalışıp çalışmadığını UI ile paylaşır. Sistem MediaProjection'ı
+        // durdurduğunda (Callback.onStop -> stopSelf) bu akış false olur ve buton
+        // otomatik olarak "Çeviriyi Başlat"a döner. Companion'da tutulur çünkü
+        // ViewModel/DI kullanılmıyor.
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning
     }
 
     // Servis ömrü boyunca yaşayan coroutine kapsamı (hata izolasyonu için SupervisorJob)
@@ -155,6 +164,9 @@ class ScreenCaptureService : Service() {
                 .onFailure { e -> Log.e(TAG, "Çeviri modeli indirilemedi", e) }
         }
 
+        // Yakalama başarıyla kuruldu; UI'a haber ver
+        _isRunning.value = true
+
         startScreenCapture()
 
         return START_NOT_STICKY
@@ -181,6 +193,9 @@ class ScreenCaptureService : Service() {
         if (::overlayManager.isInitialized) {
             overlayManager.hideOverlay()
         }
+
+        // Servis durdu; UI'ı bilgilendir
+        _isRunning.value = false
 
         super.onDestroy()
     }

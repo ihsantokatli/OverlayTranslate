@@ -22,6 +22,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.compose.runtime.collectAsState
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.ihsantokatli.overlaytranslate.service.ScreenCaptureService
 import com.ihsantokatli.overlaytranslate.ui.theme.OverlayTranslateTheme
@@ -42,8 +43,9 @@ private fun languageCodeOf(label: String): String = when (label) {
 
 @Composable
 fun TranslatorDashboard() {
-    // Arayüzdeki değişkenlerin anlık durumları (State)
-    var isRunning by remember { mutableStateOf(false) }
+    // Servisin çalışıp çalışmadığı servis companion'ından okunur. Böylece sistem
+    // MediaProjection'ı durdurduğunda buton otomatik olarak "Çeviriyi Başlat"a döner.
+    val isRunning by ScreenCaptureService.isRunning.collectAsState()
     var sourceLanguage by remember { mutableStateOf("İngilizce") }
     var targetLanguage by remember { mutableStateOf("Türkçe") }
 
@@ -81,7 +83,7 @@ fun TranslatorDashboard() {
             }
 
             context.startForegroundService(serviceIntent)
-            isRunning = true
+            // isRunning artık servis companion'ından okunuyor; elle atama yok.
         }
     }
 
@@ -228,11 +230,10 @@ fun TranslatorDashboard() {
                 if (!isRunning) {
                     startCapture()
                 } else {
-                    // Servisi durdur ve arayüz durumunu güncelle
+                    // Servisi durdur; durum servisin onDestroy'unda false olur
                     context.stopService(
                         Intent(context, ScreenCaptureService::class.java)
                     )
-                    isRunning = false
                 }
             },
             modifier = Modifier
