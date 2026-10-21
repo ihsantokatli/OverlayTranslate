@@ -165,7 +165,11 @@ fun TranslatorDashboard() {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(text = "Kaynak Dil", modifier = Modifier.padding(bottom = 8.dp))
                 Box {
-                    Button(onClick = { sourceExpanded = true }) {
+                    // Servis çalışırken dil değiştirilemez; durdurup yeniden başlatmak gerekir.
+                    Button(
+                        enabled = !isRunning,
+                        onClick = { sourceExpanded = true }
+                    ) {
                         Text(text = sourceLanguage)
                     }
                     DropdownMenu(
@@ -201,7 +205,11 @@ fun TranslatorDashboard() {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(text = "Hedef Dil", modifier = Modifier.padding(bottom = 8.dp))
                 Box {
-                    Button(onClick = { targetExpanded = true }) {
+                    // Servis çalışırken dil değiştirilemez; durdurup yeniden başlatmak gerekir.
+                    Button(
+                        enabled = !isRunning,
+                        onClick = { targetExpanded = true }
+                    ) {
                         Text(text = targetLanguage)
                     }
                     DropdownMenu(
