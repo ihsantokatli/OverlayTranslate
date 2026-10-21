@@ -41,13 +41,29 @@ private fun languageCodeOf(label: String): String = when (label) {
     else -> TranslateLanguage.ENGLISH
 }
 
+// Kalıcı dil seçimi için SharedPreferences anahtarları
+private const val PREFS_NAME = "translator_prefs"
+private const val KEY_SOURCE = "sourceLanguage"
+private const val KEY_TARGET = "targetLanguage"
+
 @Composable
 fun TranslatorDashboard() {
+    val context = LocalContext.current
+
     // Servisin çalışıp çalışmadığı servis companion'ından okunur. Böylece sistem
     // MediaProjection'ı durdurduğunda buton otomatik olarak "Çeviriyi Başlat"a döner.
     val isRunning by ScreenCaptureService.isRunning.collectAsState()
-    var sourceLanguage by remember { mutableStateOf("İngilizce") }
-    var targetLanguage by remember { mutableStateOf("Türkçe") }
+
+    // Dil seçimi kalıcı olsun (SharedPreferences); DataStore kullanılmadı.
+    val prefs = remember {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    var sourceLanguage by remember {
+        mutableStateOf(prefs.getString(KEY_SOURCE, "İngilizce") ?: "İngilizce")
+    }
+    var targetLanguage by remember {
+        mutableStateOf(prefs.getString(KEY_TARGET, "Türkçe") ?: "Türkçe")
+    }
 
     // Dropdown menülerin açık/kapalı durumunu tutan değişkenler eklendi
     var sourceExpanded by remember { mutableStateOf(false) }
@@ -56,7 +72,6 @@ fun TranslatorDashboard() {
     // Göstermek istediğimiz dil listesi
     val languages = listOf("İngilizce", "Türkçe", "Korece", "Japonca", "İspanyolca", "Rusça")
 
-    val context = LocalContext.current
     val projectionManager = context.getSystemService(
         Context.MEDIA_PROJECTION_SERVICE
     ) as MediaProjectionManager
@@ -192,6 +207,7 @@ fun TranslatorDashboard() {
                                 onClick = {
                                     sourceLanguage = lang
                                     sourceExpanded = false
+                                    prefs.edit().putString(KEY_SOURCE, lang).apply()
                                 }
                             )
                         }
@@ -222,6 +238,7 @@ fun TranslatorDashboard() {
                                 onClick = {
                                     targetLanguage = lang
                                     targetExpanded = false
+                                    prefs.edit().putString(KEY_TARGET, lang).apply()
                                 }
                             )
                         }
