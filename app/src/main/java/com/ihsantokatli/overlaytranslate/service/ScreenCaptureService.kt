@@ -55,6 +55,31 @@ class ScreenCaptureService : Service() {
         // ViewModel/DI kullanılmıyor.
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning
+
+        // Kullanıcıya gösterilecek kısa durum mesajı (model indirme, hata vb.).
+        // null ise mesaj yok demektir.
+        private val _statusMessage = MutableStateFlow<String?>(null)
+        val statusMessage: StateFlow<String?> = _statusMessage
+
+        // Aynı hata mesajının spam olmasını engeller (en fazla RATE_LIMIT_MS'de bir).
+        private const val RATE_LIMIT_MS = 5000L
+        private var lastErrorShownAt = 0L
+
+        /**
+         * Durum mesajını ayarlar. Hata mesajları RATE_LIMIT_MS içinde tekrar
+         * gösterilmez (arka planda sık sık çeviri hatası alınabilir).
+         */
+        private fun setStatus(message: String?, isError: Boolean = false) {
+            if (!isError) {
+                _statusMessage.value = message
+                return
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastErrorShownAt >= RATE_LIMIT_MS) {
+                lastErrorShownAt = now
+                _statusMessage.value = message
+            }
+        }
     }
 
     // Servis ömrü boyunca yaşayan coroutine kapsamı (hata izolasyonu için SupervisorJob)
@@ -159,9 +184,14 @@ class ScreenCaptureService : Service() {
         translationManager = TranslationManager(sourceLang, targetLang)
 
         // Çeviri modelini arka planda indir; hazır olana kadar çevrilemez.
+        setStatus("Çeviri modeli indiriliyor...")
         scope.launch {
             runCatching { translationManager.downloadModelIfNeeded() }
-                .onFailure { e -> Log.e(TAG, "Çeviri modeli indirilemedi", e) }
+                .onSuccess { setStatus("Hazır") }
+                .onFailure { e ->
+                    Log.e(TAG, "Çeviri modeli indirilemedi", e)
+                    setStatus("Model indirilemedi", isError = true)
+                }
         }
 
         // Yakalama başarıyla kuruldu; UI'a haber ver
@@ -330,6 +360,9 @@ class ScreenCaptureService : Service() {
                         val translated = fresh.map { e ->
                             val t = runCatching {
                                 translationManager.translate(e.originalText)
+                            }.onFailure { ex ->
+                                Log.e(TAG, "Çeviri hatası", ex)
+                                setStatus("Çeviri hatası", isError = true)
                             }.getOrNull()
                             val updated = e.copy(translatedText = t)
                             Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")

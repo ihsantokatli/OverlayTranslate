@@ -53,6 +53,8 @@ fun TranslatorDashboard() {
     // Servisin çalışıp çalışmadığı servis companion'ından okunur. Böylece sistem
     // MediaProjection'ı durdurduğunda buton otomatik olarak "Çeviriyi Başlat"a döner.
     val isRunning by ScreenCaptureService.isRunning.collectAsState()
+    // Servisin kullanıcıya gösterdiği kısa durum mesajı (model indirme, hata vb.)
+    val statusMessage by ScreenCaptureService.statusMessage.collectAsState()
 
     // Dil seçimi kalıcı olsun (SharedPreferences); DataStore kullanılmadı.
     val prefs = remember {
@@ -281,6 +283,15 @@ fun TranslatorDashboard() {
             Text(
                 text = if (isRunning) "Çeviriyi Durdur" else "Çeviriyi Başlat",
                 fontSize = 18.sp
+            )
+        }
+
+        // Servisin bildirdiği kısa durum mesajı (model indirme, hata vb.)
+        statusMessage?.let { message ->
+            Text(
+                text = message,
+                fontSize = 14.sp,
+                modifier = Modifier.padding(top = 12.dp)
             )
         }
     }
