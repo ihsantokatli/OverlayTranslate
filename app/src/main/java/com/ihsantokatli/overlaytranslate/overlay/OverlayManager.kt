@@ -21,8 +21,15 @@ import com.ihsantokatli.overlaytranslate.model.TextEntity
  */
 class TranslationOverlayView(context: Context) : View(context) {
 
-    // Çizilecek çeviri sonuçları (boundingBox + translatedText)
-    private var items: List<TextEntity> = emptyList()
+    // Çizilecek hazır öğeler. StaticLayout setItems'ta bir kez hesaplanır;
+    // onDraw'da yeniden kurulmaz (her karede tekrar hesap pahalıydı).
+    private var drawItems: List<DrawItem> = emptyList()
+
+    // Tek bir çeviri kutusu: boundingBox + hazır metin düzeni
+    private class DrawItem(
+        val box: android.graphics.Rect,
+        val layout: StaticLayout
+    )
 
     // Metnin arkasındaki yarı opak koyu kutu
     private val boxPaint = Paint().apply {
@@ -37,31 +44,19 @@ class TranslationOverlayView(context: Context) : View(context) {
         typeface = Typeface.DEFAULT_BOLD
     }
 
-    /** Çizilecek listeyi günceller ve görünümü yeniden çizer. */
+    /** Çizilecek listeyi günceller, StaticLayout'ları bir kez hesaplar ve yeniden çizer. */
     fun setItems(list: List<TextEntity>) {
-        items = list
-        invalidate()
-    }
+        // Her entity için StaticLayout'ı burada bir kez kur; onDraw sadece çizecek.
+        drawItems = list.mapNotNull { entity ->
+            val box = entity.boundingBox ?: return@mapNotNull null
+            val text = entity.translatedText
+            if (text.isNullOrBlank()) return@mapNotNull null
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-
-        items.forEach { entity ->
-            val box = entity.boundingBox ?: return@forEach
-            val text = entity.translatedText ?: return@forEach
-            if (text.isBlank()) return@forEach
-
-            // 1. Orijinal metnin üzerine yarı opak koyu dikdörtgen
-            canvas.drawRect(box, boxPaint)
-
-            // 2. Yazı boyutu: kutu yüksekliğinin %60'ı, 24f-48f arası kısıtlı.
-            //    (Sonradan ince ayar yapılabilir.)
+            // Yazı boyutu: kutu yüksekliğinin %60'ı, 24f-48f arası kısıtlı.
             textPaint.textSize = (box.height() * 0.6f).coerceIn(24f, 48f)
-
             // Koyu gölge katmanı: koyu zemin üzerinde okunabilirliği artırır
             textPaint.setShadowLayer(textPaint.textSize / 8f, 0f, 0f, Color.BLACK)
 
-            // 3. Metni kutu genişliğine sararak StaticLayout ile hizala
             val boxWidth = box.width().coerceAtLeast(1)
             val layout = StaticLayout.Builder
                 .obtain(text, 0, text.length, textPaint, boxWidth)
@@ -69,9 +64,23 @@ class TranslationOverlayView(context: Context) : View(context) {
                 .setIncludePad(false)
                 .build()
 
+            DrawItem(box, layout)
+        }
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+
+        // Sadece önceden hesaplanmış öğeleri çiz (yeni StaticLayout kurulmaz).
+        drawItems.forEach { item ->
+            // 1. Orijinal metnin üzerine yarı opak koyu dikdörtgen
+            canvas.drawRect(item.box, boxPaint)
+
+            // 2. Metni kutu konumuna kaydırıp çiz
             canvas.save()
-            canvas.translate(box.left.toFloat(), box.top.toFloat())
-            layout.draw(canvas)
+            canvas.translate(item.box.left.toFloat(), item.box.top.toFloat())
+            item.layout.draw(canvas)
             canvas.restore()
         }
     }
