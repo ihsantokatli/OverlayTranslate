@@ -67,6 +67,10 @@ class ScreenCaptureService : Service() {
     // Son işlemenin yapıldığı an (throttle için)
     private var lastRun = 0L
 
+    // Son karenin işlenmesinin bittiği an; PERF loglarında kareler arası bekleme
+    // ve dönüşüm süresi ölçmek için kullanılır.
+    private var lastFrameEnd = 0L
+
     // Geri besleme döngüsünü kesmek için: ekrana bastığımız çeviri metinleri.
     // MediaProjection overlay'i de yakaladığı için aynı metni sonraki karede OCR
     // tekrar okur ve sonsuz çeviri döngüsüne girer. Okunan originalText bu kümede
@@ -244,6 +248,7 @@ class ScreenCaptureService : Service() {
                 lastRun = now
 
                 // Bitmap'e çevir. image.close() her durumda çağrılmalı.
+                val convertStart = SystemClock.elapsedRealtime()
                 val bitmap = try {
                     image.toBitmap()
                 } catch (e: Exception) {
@@ -252,6 +257,7 @@ class ScreenCaptureService : Service() {
                 } finally {
                     image.close()
                 }
+                Log.d("PERF", "Image->Bitmap dönüşüm süresi=${SystemClock.elapsedRealtime() - convertStart}ms")
 
                 if (bitmap != null) {
                     processFrame(bitmap)
@@ -276,10 +282,20 @@ class ScreenCaptureService : Service() {
 
     /** Yakalanan kare üzerinde OCR çalıştırır, sonuçları çevirir, çizer ve loglar. */
     private fun processFrame(bitmap: Bitmap) {
+        val frameStart = SystemClock.elapsedRealtime()
+        val convertMs = frameStart - lastFrameEnd
+        Log.d(
+            "PERF",
+            "Kare: ${bitmap.width}x${bitmap.height}, " +
+                "kareler arası bekleme=${convertMs}ms"
+        )
+
         ocrManager.recognize(
             bitmap,
             rotation = 0,
             onSuccess = { entities ->
+                val ocrMs = SystemClock.elapsedRealtime() - frameStart
+                Log.d("PERF", "OCR süresi=${ocrMs}ms, blok sayısı=${entities.size}")
                 entities.forEach { entity ->
                     Log.d("OCR", "${entity.originalText} -> ${entity.boundingBox}")
                 }
@@ -294,6 +310,7 @@ class ScreenCaptureService : Service() {
                 // olduğu gibi bırak, yeniden çizme.
                 if (fresh.isNotEmpty()) {
                     // Her taze entity'yi çevir, sonucu translatedText alanına yaz ve logla.
+                    val translateStart = SystemClock.elapsedRealtime()
                     scope.launch {
                         val translated = fresh.map { e ->
                             val t = runCatching {
@@ -303,6 +320,14 @@ class ScreenCaptureService : Service() {
                             Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
                             updated
                         }
+
+                        val translateMs = SystemClock.elapsedRealtime() - translateStart
+                        val totalMs = SystemClock.elapsedRealtime() - frameStart
+                        Log.d(
+                            "PERF",
+                            "Çeviri süresi=${translateMs}ms, " +
+                                "toplam kare süresi=${totalMs}ms"
+                        )
 
                         // Bastığımız çeviri metinlerini kümeye ekle ki sonraki
                         // karede OCR aynı metni okursa elelim.
@@ -319,16 +344,19 @@ class ScreenCaptureService : Service() {
 
                         bitmap.recycle()
                         isProcessing = false
+                        lastFrameEnd = SystemClock.elapsedRealtime()
                     }
                 } else {
                     bitmap.recycle()
                     isProcessing = false
+                    lastFrameEnd = SystemClock.elapsedRealtime()
                 }
             },
             onFailure = { exception ->
                 Log.e("OCR", "OCR hatası", exception)
                 bitmap.recycle()
                 isProcessing = false
+                lastFrameEnd = SystemClock.elapsedRealtime()
             }
         )
     }
