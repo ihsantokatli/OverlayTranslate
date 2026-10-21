@@ -52,16 +52,23 @@ Notlar:
 
 `yeniplan.md` madde 3.1 ve 3.2, kararları **`PERF` loglarına** bağlı:
 
-- **3.1 Yarı çözünürlük OCR:** uygulanmadı. Gerekçe: OCR süresinin 400-500ms üzerinde
-  olup olmadığı **cihazda çalıştırılmadan ölçülemedi**. Cihaz/emülatör yok; sadece derleme
-  doğrulanıyor. Doğrulanmamış varsayıma göre `Rect` çarpanı eklemek, koordinat ölçekleme
-  hatası riski taşıdığı için eklenmedi. **Kullanıcı cihazda Logcat'te `PERF` → "OCR süresi"
-  değerine bakmalı; >400-500ms çıkarsa bu madde uygulanmalı.**
-- **3.2 `Dispatchers.IO`/`Default`:** uygulanmadı. Gerekçe: ML Kit zaten kendi thread'inde
-  asenkron çalışıyor; önizleme karşılaştırması 64x36 (2304 piksel) olduğundan ana thread'i
-  belirgin şekilde meşgul etmiyor. PERF loglarında aksi kanıtlanana kadar dokunulmadı.
+- **3.1 Yarı çözünürlük OCR:** atlandı. Gerekçe: cihazda ölçülen kalıcı OCR süresi
+  **~310ms (4 blok)**; ilk karedeki 1492ms model lazy-load'ıydı, sonraki kareler 310ms'ye
+  oturdu. Bu değer planın uygulama eşiğinin (400-500ms) altında. Ayrıca Tur 2 sonrası OCR
+  yalnızca değişim anında çalıştığı için ~300-400ms gecikme kabul edilebilir. Yarı
+  çözünürlük küçük metinlerde doğruluk düşüreceği için bu hızda uygulanmadı.
+- **3.2 `Dispatchers.IO`/`Default`:** atlandı. Gerekçe: ML Kit zaten kendi thread'inde
+  asenkron çalışıyor; önizleme karşılaştırması 64x36 (2304 piksel). `Image->Bitmap`
+  dönüşümü ana thread'de ~**41-72ms** sürüyor ama bu OverlayTranslate'in kendi süreci
+  (hedef uygulamanın ana thread'ini etkilemiyor) ve ekran sabitken kare üretilmediği için
+  sürekli değil. Belirgin tıkanma kanıtı olmadığı için dokunulmadı.
 
-## Kullanıcı testi için notlar (çalışma zamanı doğrulanamadı)
+## Kullanıcı testi için notlar (kısmen cihazdan doğrulandı)
+
+Cihazdan gelen `PERF` logları: OCR ~310ms (4 blok), ilk kare 1492ms (model lazy-load),
+`Image->Bitmap` 41-72ms. Tur 3 maddeleri bu ölçümlere göre atlandı (yukarıya bak).
+
+Hâlâ kullanıcıda test edilmesi gerekenler:
 
 - Statik ekranda beklerken Logcat'te sürekli OCR çalışmamalı (sadece "Değişim ortalaması" logu).
 - Sayfa kaydırınca eski çeviri kutuları kalmamalı; titreme sadece içerik değiştiğinde olur.
