@@ -30,7 +30,8 @@ class TranslationOverlayView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
 
-    // Çeviri metnini çizen boya
+    // Çeviri metnini çizen boya. Okunabilirlik için koyu gölge katmanı eklenir
+    // (koyu zemin üzerinde kenarlıklı/outline efekti verir).
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         typeface = Typeface.DEFAULT_BOLD
@@ -56,6 +57,9 @@ class TranslationOverlayView(context: Context) : View(context) {
             // 2. Yazı boyutu: kutu yüksekliğinin %60'ı, 24f-48f arası kısıtlı.
             //    (Sonradan ince ayar yapılabilir.)
             textPaint.textSize = (box.height() * 0.6f).coerceIn(24f, 48f)
+
+            // Koyu gölge katmanı: koyu zemin üzerinde okunabilirliği artırır
+            textPaint.setShadowLayer(textPaint.textSize / 8f, 0f, 0f, Color.BLACK)
 
             // 3. Metni kutu genişliğine sararak StaticLayout ile hizala
             val boxWidth = box.width().coerceAtLeast(1)
