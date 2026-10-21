@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
 import android.provider.Settings
@@ -25,9 +26,24 @@ class TranslationOverlayView(context: Context) : View(context) {
     // onDraw'da yeniden kurulmaz (her karede tekrar hesap pahalıydı).
     private var drawItems: List<DrawItem> = emptyList()
 
-    // Tek bir çeviri kutusu: boundingBox + hazır metin düzeni
+    // --- Metin boyutu/hizalama ayarları (kolayca değiştirilebilir) ---
+    // Yazı boyutunun orijinal kutu yüksekliğine oranı. Kaynak yazıya yakın görünmesi
+    // için 0.75; küçük/garanti çıkarsa artırılabilir.
+    private val SIZE_RATIO = 0.75f
+    // Yazı boyutu alt/üst sınırları (piksel, ekran çözünürlüğüne göre).
+    private val MIN_TEXT_SIZE = 16f
+    private val MAX_TEXT_SIZE = 72f
+    // Satırlar kutuya sığmazsa fontu bu adımla kademeli küçült.
+    private val SHRINK_STEP = 0.9f
+
+    // Tek bir çeviri kutusu: çizilecek koyu dikdörtgen + hazır metin düzeni.
+    // box, orijinal boundingBox'tan farklı olabilir: uzun çeviride kutu dikey
+    // olarak büyütülür ki metin koyu kutunun dışına taşmasın.
     private class DrawItem(
-        val box: android.graphics.Rect,
+        val box: Rect,
+        val textSize: Float,
+        val textLeft: Float,
+        val textTop: Float,
         val layout: StaticLayout
     )
 
@@ -46,25 +62,61 @@ class TranslationOverlayView(context: Context) : View(context) {
 
     /** Çizilecek listeyi günceller, StaticLayout'ları bir kez hesaplar ve yeniden çizer. */
     fun setItems(list: List<TextEntity>) {
-        // Her entity için StaticLayout'ı burada bir kez kur; onDraw sadece çizecek.
         drawItems = list.mapNotNull { entity ->
-            val box = entity.boundingBox ?: return@mapNotNull null
+            val origBox = entity.boundingBox ?: return@mapNotNull null
             val text = entity.translatedText
             if (text.isNullOrBlank()) return@mapNotNull null
 
-            // Yazı boyutu: kutu yüksekliğinin %60'ı, 24f-48f arası kısıtlı.
-            textPaint.textSize = (box.height() * 0.6f).coerceIn(24f, 48f)
-            // Koyu gölge katmanı: koyu zemin üzerinde okunabilirliği artırır
-            textPaint.setShadowLayer(textPaint.textSize / 8f, 0f, 0f, Color.BLACK)
+            // 1. Başlangıç yazı boyutu: orijinal kutu yüksekliğinin SIZE_RATIO'si
+            //    (kaynak yazıya yakın boyut için 0.75; MAX_TEXT_SIZE ile sınırlı).
+            var textSize = (origBox.height() * SIZE_RATIO)
+                .coerceIn(MIN_TEXT_SIZE, MAX_TEXT_SIZE)
 
-            val boxWidth = box.width().coerceAtLeast(1)
-            val layout = StaticLayout.Builder
-                .obtain(text, 0, text.length, textPaint, boxWidth)
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setIncludePad(false)
-                .build()
+            // 2. Metni kutu içi dolguyla yerleştir; satırlar orijinal kutuya
+            //    sığmazsa (uzun çeviri) fontu SHRINK_STEP ile kademeli küçült.
+            var padX = 0f
+            var padY = 0f
+            val layout: StaticLayout
+            while (true) {
+                padX = textSize * 0.2f
+                padY = textSize * 0.15f
+                textPaint.textSize = textSize
+                textPaint.setShadowLayer(textSize / 8f, 0f, 0f, Color.BLACK)
+                val contentWidth = (origBox.width() - 2 * padX).toInt().coerceAtLeast(1)
+                val candidate = StaticLayout.Builder
+                    .obtain(text, 0, text.length, textPaint, contentWidth)
+                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                    .setIncludePad(false)
+                    .build()
+                if (candidate.height + 2 * padY <= origBox.height() ||
+                    textSize <= MIN_TEXT_SIZE
+                ) {
+                    layout = candidate
+                    break
+                }
+                textSize = (textSize * SHRINK_STEP).coerceAtLeast(MIN_TEXT_SIZE)
+            }
 
-            DrawItem(box, layout)
+            // 3. Çizilecek koyu kutu: orijinal yükseklik korunur; metin hâlâ
+            //    sığmıyorsa kutu dikey olarak büyür (taşma olmasın diye) ve
+            //    orijinal kutuya dikey ortalanır.
+            val boxHeight = maxOf(
+                origBox.height().toFloat(),
+                layout.height + 2 * padY
+            )
+            val boxTop = (origBox.centerY() - boxHeight / 2f).coerceAtLeast(0f)
+            val drawBox = Rect(
+                origBox.left,
+                boxTop.toInt(),
+                origBox.right,
+                (boxTop + boxHeight).toInt()
+            )
+
+            // Metin, çizilen kutu içinde dikey/yatay ortalanır.
+            val textLeft = origBox.left + padX
+            val textTop = drawBox.top + (drawBox.height() - layout.height) / 2f
+
+            DrawItem(drawBox, textSize, textLeft, textTop, layout)
         }
         invalidate()
     }
@@ -74,12 +126,17 @@ class TranslationOverlayView(context: Context) : View(context) {
 
         // Sadece önceden hesaplanmış öğeleri çiz (yeni StaticLayout kurulmaz).
         drawItems.forEach { item ->
-            // 1. Orijinal metnin üzerine yarı opak koyu dikdörtgen
+            // Tüm StaticLayout'lar aynı textPaint'i paylaşır; her öğe kendi
+            // boyutuyla çizilmeli, aksi halde hepsi son ayarı kullanır.
+            textPaint.textSize = item.textSize
+            textPaint.setShadowLayer(item.textSize / 8f, 0f, 0f, Color.BLACK)
+
+            // 1. Metnin arkasındaki yarı opak koyu dikdörtgen
             canvas.drawRect(item.box, boxPaint)
 
-            // 2. Metni kutu konumuna kaydırıp çiz
+            // 2. Metni kutu içine kaydırıp çiz
             canvas.save()
-            canvas.translate(item.box.left.toFloat(), item.box.top.toFloat())
+            canvas.translate(item.textLeft, item.textTop)
             item.layout.draw(canvas)
             canvas.restore()
         }
