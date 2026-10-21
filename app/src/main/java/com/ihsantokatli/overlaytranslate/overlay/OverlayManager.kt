@@ -155,6 +155,12 @@ class OverlayManager(private val context: Context) {
     // Ekranda çizilen aktif görünüm referansı
     private var overlayView: TranslationOverlayView? = null
 
+    // Servis durduğunda true olur. Durdurma anında hâlâ çalışan bir coroutine geç de
+    // olsa `showTranslations` çağırırsa view yeniden eklenir ve yazılar ekranda kalır;
+    // bu bayrak o geç gelen istekleri yok sayar.
+    @Volatile
+    private var released = false
+
     /**
      * Overlay (diğer uygulamaların üzerinde görüntüleme) izninin verilip verilmediğini kontrol eder.
      */
@@ -169,6 +175,11 @@ class OverlayManager(private val context: Context) {
      * @param list Çizilecek çeviri sonuçları (boundingBox + translatedText)
      */
     fun showTranslations(list: List<TextEntity>) {
+        // Servis durmuşsa çizim yapılmaz (geç gelen çeviri sonucu ekrana geri
+        // eklenmesin; aksi halde "Durdur"a basılınca metinler ekranda kalır).
+        if (released) {
+            return
+        }
         // İzin yoksa çizim yapılmaz (Adım 6'da izin istenecek)
         if (!canDrawOverlays()) {
             return
@@ -215,6 +226,9 @@ class OverlayManager(private val context: Context) {
      * Temiz yakalama (değişiklik algınca gizle-OCR-geri aç) akışında kullanılır.
      */
     fun setVisible(visible: Boolean) {
+        if (released) {
+            return
+        }
         val view = overlayView ?: return
         view.post {
             view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
@@ -222,9 +236,11 @@ class OverlayManager(private val context: Context) {
     }
 
     /**
-     * Ekranda aktif olan overlay görünümünü kaldırır.
+     * Ekranda aktif olan overlay görünümünü kaldırır. Servis dururken çağrılır;
+     * sonrasındaki tüm çizim/gösterme istekleri `released` sebebiyle yok sayılır.
      */
     fun hideOverlay() {
+        released = true
         overlayView?.let { view ->
             try {
                 windowManager.removeView(view)
