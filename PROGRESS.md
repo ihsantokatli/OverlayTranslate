@@ -32,14 +32,42 @@ Notlar:
 - `collectAsState()` kullanıldı (`collectAsStateWithLifecycle` değil); yeni bağımlılık eklenmedi.
 - ViewModel/DI (Hilt) kullanılmadı; servis durumu companion'da tutuluyor (plan kapsamı gereği).
 
-## Tur 2 — Geri besleme döngüsü (bekliyor)
+## Tur 2 — Geri besleme döngüsü (tamamlandı, commit `b06cf2d`)
 
-Değişiklik algılama (64x36 gri tonlamalı önizleme), `OverlayManager.setVisible`,
-durum makinesi (IDLE/HIDING/CAPTURING/PROCESSING) ve `shownTranslations` güvenlik ağı.
+- `OverlayManager.setVisible(visible)` eklendi (view'ı kaldırmadan `visibility` değiştirir).
+- `ScreenCaptureService`'e durum makinesi: `IDLE → HIDING → CAPTURING → PROCESSING → IDLE`.
+  - `IDLE`: her kare için 64x36 gri tonlamalı önizleme üretilir, bir öncekiyle kıyaslanır.
+    Overlay kutuları (önizleme ölçeğine çevrilip) karşılaştırma dışı bırakılır; overlay
+    kendisi "değişiklik" sayılmaz. fark < `CHANGE_THRESHOLD(8.0f)` ise kare atılır, OCR çalışmaz.
+  - `HIDING`: değişiklik algılanınca overlay `INVISIBLE`, `HIDE_DELAY_MS (120ms)` bekleme.
+    Bu sırada gelen kareler atılır (gizleme geç etkili).
+  - `CAPTURING`: gizlemeden sonra gelen ilk temiz kare OCR'a verilir.
+  - `PROCESSING`: OCR + çeviri; iş bitince overlay geri açılır, önizleme tabanı güncellenir.
+- Statik ekranda VirtualDisplay kare üretmeyebilir → `CAPTURE_TIMEOUT_MS (1500ms)` sonrası
+  overlay geri açılıp `IDLE`'e dönülür (sonsuz bekleme yok).
+- `shownTranslations` artık **güvenlik ağı**; ana mekanizma temiz yakalama.
+- `PERF` loguna "Değişim ortalaması" eklendi.
 
-## Tur 3 — Performans (bekliyor)
+## Tur 3 — Performans (beklemede — ölçüm gerekli)
 
-`PERF` loglarına göre karar:
+`yeniplan.md` madde 3.1 ve 3.2, kararları **`PERF` loglarına** bağlı:
 
-- OCR > 400-500ms ise → yarı çözünürlük Rect çarpanı uygulanacak.
-- Değilse → atlanacak ve gerekçe yazılacak.
+- **3.1 Yarı çözünürlük OCR:** uygulanmadı. Gerekçe: OCR süresinin 400-500ms üzerinde
+  olup olmadığı **cihazda çalıştırılmadan ölçülemedi**. Cihaz/emülatör yok; sadece derleme
+  doğrulanıyor. Doğrulanmamış varsayıma göre `Rect` çarpanı eklemek, koordinat ölçekleme
+  hatası riski taşıdığı için eklenmedi. **Kullanıcı cihazda Logcat'te `PERF` → "OCR süresi"
+  değerine bakmalı; >400-500ms çıkarsa bu madde uygulanmalı.**
+- **3.2 `Dispatchers.IO`/`Default`:** uygulanmadı. Gerekçe: ML Kit zaten kendi thread'inde
+  asenkron çalışıyor; önizleme karşılaştırması 64x36 (2304 piksel) olduğundan ana thread'i
+  belirgin şekilde meşgul etmiyor. PERF loglarında aksi kanıtlanana kadar dokunulmadı.
+
+## Kullanıcı testi için notlar (çalışma zamanı doğrulanamadı)
+
+- Statik ekranda beklerken Logcat'te sürekli OCR çalışmamalı (sadece "Değişim ortalaması" logu).
+- Sayfa kaydırınca eski çeviri kutuları kalmamalı; titreme sadece içerik değiştiğinde olur.
+- Servis durdurulunca (sistem ya da buton) buton "Çeviriyi Başlat"a dönmeli.
+
+## Tur 2-3 sonrası bilinen sınırlar
+
+- Uzun çeviri metni StaticLayout kutusunu aşabilir (taşma) — ele alınmadı.
+- JVM unit testi eklenmedi (saf fonksiyonlar için) — kapsam dışı bırakıldı.
