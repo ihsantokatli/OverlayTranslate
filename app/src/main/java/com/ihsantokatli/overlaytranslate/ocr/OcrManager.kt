@@ -43,12 +43,19 @@ class OcrManager : AutoCloseable {
     }
 
     /** TextEntity.boundingBox Rect'i left/top/right/bottom koordinatlarını taşır. */
-    private fun Text.toTextEntities(): List<TextEntity> = textBlocks.map { block ->
-        TextEntity(
-            originalText = block.text,
-            boundingBox = block.boundingBox?.let { Rect(it) }
-        )
-    }
+    private fun Text.toTextEntities(): List<TextEntity> = textBlocks.mapNotNull { block ->
+        val text = block.text.trim()
+        val box = block.boundingBox?.let { Rect(it) }
+
+        if (text.isEmpty() || box == null || box.width() <= 0 || box.height() <= 0) {
+            null
+        } else {
+            TextEntity(
+                originalText = text,
+                boundingBox = box
+            )
+        }
+    }.sortedWith(compareBy<TextEntity> { it.boundingBox!!.top }.thenBy { it.boundingBox!!.left })
 
     /** Bu yöneticinin kullandığı ML Kit recognizer kaynağını kapatır. */
     override fun close() {
