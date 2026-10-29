@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.Log
 import android.view.View
 import android.view.WindowManager
 import com.ihsantokatli.overlaytranslate.model.TextEntity
@@ -93,6 +94,14 @@ class TranslationOverlayView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        // Teşhis: overlay penceresi gerçekten (0,0)'dan başlıyor mu? İnset
+        // uygulanırsa konum (0, durum çubuğu) gibi çıkar ve tüm çizim kayar.
+        val location = IntArray(2)
+        getLocationOnScreen(location)
+        Log.d(
+            "Overlay",
+            "Görünüm ${w}x$h, ekran konumu=(${location[0]}, ${location[1]})"
+        )
         if ((w != oldw || h != oldh) && w > 0 && h > 0) {
             if (lastEntities.isNotEmpty()) {
                 setItems(lastEntities)
@@ -351,6 +360,18 @@ class OverlayManager(
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
+
+        // Android 11+ overlay pencerelerine sistem çubuğu insetleri uygular; pencere
+        // durum çubuğu kadar aşağıya kayar ve OCR koordinatları ekranla hizasız kalır
+        // (çizim sabit olarak ~durum çubuğu yüksekliği kadar aşağıda görünür).
+        // Insetleri kapatıp pencerenin tüm ekranı kaplamasını garantiliyoruz.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            layoutParams.fitInsetsTypes = 0
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            layoutParams.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
 
         val view = TranslationOverlayView(context, this.style)
         view.setItems(list)
