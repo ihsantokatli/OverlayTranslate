@@ -56,13 +56,14 @@ class ScreenCaptureService : Service() {
         private const val CHANNEL_ID = "screen_capture_channel"
         private const val NOTIFICATION_ID = 1001
         private const val FRAME_INTERVAL_MS = 1000L
-        private const val MAX_SHOWN_ENTRIES = 200
+        // Aynı metni her karede yeniden çevirmemek için sonuç önbelleği.
+        private const val MAX_TRANSLATION_CACHE = 500
 
         private const val PREVIEW_WIDTH = 64
         private const val PREVIEW_HEIGHT = 36
         private const val CHANGE_THRESHOLD = 8.0f
         private const val HIDE_DELAY_MS = 120L
-        private const val CAPTURE_TIMEOUT_MS = 1500L
+        private const val CAPTURE_TIMEOUT_MS = 600L
 
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_PERMISSION_DATA = "permissionData"
@@ -185,7 +186,9 @@ class ScreenCaptureService : Service() {
 
     private var lastFrameEnd = 0L
 
-    private val shownTranslations = mutableSetOf<String>()
+    // Kaynak metin -> çeviri. Ekrandaki tüm bloklar her karede çizildiği için
+    // aynı metin tekrar çevrilmez; çeviri buradan anında gelir.
+    private val translationCache = LinkedHashMap<String, String>()
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -517,7 +520,7 @@ class ScreenCaptureService : Service() {
         isProcessing = false
         lastPreview = null
         overlayRects = emptyList()
-        shownTranslations.clear()
+        translationCache.clear()
         lastRun = 0L
         lastFrameEnd = 0L
         if (::overlayManager.isInitialized && overlayManager.isOverlayShowing()) {
@@ -547,10 +550,16 @@ class ScreenCaptureService : Service() {
                 lastRun = SystemClock.elapsedRealtime()
 
                 val bitmap = image.toBitmapOrNull() ?: run {
+                    // Kare alınamadı; overlay gizli kalmasın.
+                    overlayManager.setVisible(true)
                     captureState = CaptureState.IDLE
                     isProcessing = false
                     return
                 }
+                // Temiz kare alındı. Overlay'i OCR/çeviri bitmeden geri göster:
+                // önceden çeviri sonuna kadar gizli kalıyor, metinler uzun süre
+                // ekrandan kayboluyordu.
+                overlayManager.setVisible(true)
                 processFrame(bitmap, buildPreview(bitmap), captureGeneration)
             }
             CaptureState.IDLE -> {
@@ -617,26 +626,29 @@ class ScreenCaptureService : Service() {
                     Log.d("OCR", "${entity.originalText} -> ${entity.boundingBox}")
                 }
 
-                val fresh = entities.filter {
-                    it.originalText.trim() !in shownTranslations
-                }
-
-                if (fresh.isEmpty()) {
-                    bitmap.recycle()
-                    finishFrame(null)
-                    return@recognize
-                }
-
                 val translateStart = SystemClock.elapsedRealtime()
                 scope.launch {
-                    val translated = fresh.map { e ->
-                        val t = runCatching {
-                            translationManager.translate(e.originalText)
+                    // Ekrandaki tüm bloklar çevrilip çizilir; önbellekte olanlar
+                    // tekrar çevrilmez. Önceki sürümde yalnızca "yeni" bloklar
+                    // çizildiği için her karede eski çeviriler kayboluyor,
+                    // metinler sabit durmuyordu.
+                    val translated = entities.map { entity ->
+                        val key = entity.originalText.trim()
+                        val cached = translationCache[key]
+                        val t = cached ?: runCatching {
+                            translationManager.translate(entity.originalText)
                         }.onFailure { ex ->
                             Log.e(TAG, "Çeviri hatası", ex)
                             setStatus("Çeviri hatası", isError = true)
-                        }.getOrNull()
-                        val updated = e.copy(translatedText = t)
+                        }.getOrNull()?.also { result ->
+                            if (key.isNotEmpty()) {
+                                if (translationCache.size >= MAX_TRANSLATION_CACHE) {
+                                    translationCache.clear()
+                                }
+                                translationCache[key] = result
+                            }
+                        }
+                        val updated = entity.copy(translatedText = t)
                         Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
                         updated
                     }
@@ -648,13 +660,6 @@ class ScreenCaptureService : Service() {
                         "Çeviri süresi=${translateMs}ms, " +
                             "toplam kare süresi=${totalMs}ms"
                     )
-
-                    translated.forEach { e ->
-                        e.translatedText?.trim()?.let { shownTranslations.add(it) }
-                    }
-                    if (shownTranslations.size > MAX_SHOWN_ENTRIES) {
-                        shownTranslations.clear()
-                    }
 
                     bitmap.recycle()
                     if (generation != captureGeneration) return@launch
