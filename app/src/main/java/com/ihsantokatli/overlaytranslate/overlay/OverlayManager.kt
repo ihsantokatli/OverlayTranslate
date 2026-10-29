@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.Log
 import android.view.View
 import android.view.WindowManager
 import com.ihsantokatli.overlaytranslate.model.TextEntity
@@ -93,6 +94,14 @@ class TranslationOverlayView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        // Teşhis: overlay penceresi gerçekten (0,0)'dan başlıyor mu? İnset
+        // uygulanırsa konum (0, durum çubuğu) gibi çıkar ve tüm çizim kayar.
+        val location = IntArray(2)
+        getLocationOnScreen(location)
+        Log.d(
+            "Overlay",
+            "Görünüm ${w}x$h, ekran konumu=(${location[0]}, ${location[1]})"
+        )
         if ((w != oldw || h != oldh) && w > 0 && h > 0) {
             if (lastEntities.isNotEmpty()) {
                 setItems(lastEntities)
@@ -199,10 +208,34 @@ class TranslationOverlayView(
                 bottom.toInt()
             )
 
-            // 5. Metin, çizilen kutu içinde yatay ve dikey ortalanır;
-            //    ekran sınırları içinde kalması garanti edilir.
+            // 5. Metin, çizilen kutu içinde yatay ve dikey ortalanır.
+            //    Dikeyde em kutusu (ascent+descent) değil, gerçek glif (mürekkep)
+            //    sınırları ortalanır. StaticLayout yüksekliği ascent/descent payını
+            //    da kapsadığı için yalnızca onu ortalayınca metin, orijinal OCR
+            //    kutusuna göre birkaç piksel aşağıda kalıyordu.
+            val inkBounds = Rect()
+            var inkTop = Float.MAX_VALUE
+            var inkBottom = -Float.MAX_VALUE
+            for (line in 0 until layout.lineCount) {
+                val lineStart = layout.getLineStart(line)
+                val lineEnd = layout.getLineVisibleEnd(line)
+                if (lineEnd <= lineStart) continue
+                val lineText = text.substring(lineStart, lineEnd)
+                if (lineText.isBlank()) continue
+                textPaint.getTextBounds(lineText, 0, lineText.length, inkBounds)
+                val baseline = layout.getLineBaseline(line).toFloat()
+                inkTop = minOf(inkTop, baseline + inkBounds.top)
+                inkBottom = maxOf(inkBottom, baseline + inkBounds.bottom)
+            }
+
             val rawTextLeft = drawBox.left + (drawBox.width() - layout.width) / 2f
-            val rawTextTop = drawBox.top + (drawBox.height() - layout.height) / 2f
+            val rawTextTop = if (inkBottom > inkTop) {
+                // Mürekkep yüksekliğini kutuya ortala, sonra layout'u bu ofsete taşı.
+                drawBox.top + (drawBox.height() - (inkBottom - inkTop)) / 2f - inkTop
+            } else {
+                // Ölçüm yapılamadıysa em kutusuna göre ortala.
+                drawBox.top + (drawBox.height() - layout.height) / 2f
+            }
 
             val textLeft = rawTextLeft.coerceIn(
                 0f,
@@ -327,6 +360,18 @@ class OverlayManager(
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
+
+        // Android 11+ overlay pencerelerine sistem çubuğu insetleri uygular; pencere
+        // durum çubuğu kadar aşağıya kayar ve OCR koordinatları ekranla hizasız kalır
+        // (çizim sabit olarak ~durum çubuğu yüksekliği kadar aşağıda görünür).
+        // Insetleri kapatıp pencerenin tüm ekranı kaplamasını garantiliyoruz.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            layoutParams.fitInsetsTypes = 0
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            layoutParams.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
 
         val view = TranslationOverlayView(context, this.style)
         view.setItems(list)
