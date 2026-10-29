@@ -18,9 +18,16 @@ import com.ihsantokatli.overlaytranslate.model.TextEntity
 
 /**
  * Çeviri kutularını, orijinal metnin boundingBox koordinatları üzerine çizen görünüm.
- * Her entity için yarı opak koyu bir dikdörtgen ve üzerine sarılan beyaz çeviri metni çizilir.
+ * Görünüm ayarları (yazı ölçeği, arka plan rengi, saydamlık vb.) [OverlayStyle] üzerinden dinamik olarak verilebilir.
+ * Ekran sınırlarını aşan kutular ve metinler görünür alan içinde tutulur.
  */
-class TranslationOverlayView(context: Context) : View(context) {
+class TranslationOverlayView(
+    context: Context,
+    private var style: OverlayStyle = OverlayStyle()
+) : View(context) {
+
+    // Son iletilen entity listesi (view boyutu değiştiğinde veya stil güncellendiğinde yeniden hesaplama için)
+    private var lastEntities: List<TextEntity> = emptyList()
 
     // Çizilecek hazır öğeler. StaticLayout setItems'ta bir kez hesaplanır;
     // onDraw'da yeniden kurulmaz (her karede tekrar hesap pahalıydı).
@@ -47,30 +54,77 @@ class TranslationOverlayView(context: Context) : View(context) {
         val layout: StaticLayout
     )
 
-    // Metnin arkasındaki yarı opak koyu kutu
+    // Metnin arkasındaki yarı opak koyu kutu boyası
     private val boxPaint = Paint().apply {
-        color = Color.parseColor("#E61E1E2E")
         style = Paint.Style.FILL
+        // `apply` bloğunda `style` Paint'in kendi alanına çözümlenir; view'ın
+        // stilini açıkça belirtmek gerekir.
+        color = this@TranslationOverlayView.style.getEffectiveBackgroundColor()
     }
 
     // Çeviri metnini çizen boya. Okunabilirlik için koyu gölge katmanı eklenir
     // (koyu zemin üzerinde kenarlıklı/outline efekti verir).
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
+        color = this@TranslationOverlayView.style.textColor
         typeface = Typeface.DEFAULT_BOLD
     }
 
+    /**
+     * Overlay stilini günceller ve görünümü yeniden hesaplayıp çizer.
+     */
+    fun setStyle(newStyle: OverlayStyle) {
+        this.style = newStyle
+        boxPaint.color = newStyle.getEffectiveBackgroundColor()
+        textPaint.color = newStyle.textColor
+        if (lastEntities.isNotEmpty()) {
+            setItems(lastEntities)
+        } else {
+            invalidate()
+        }
+    }
+
+    private fun getScreenWidth(): Int {
+        return if (width > 0) width else context.resources.displayMetrics.widthPixels
+    }
+
+    private fun getScreenHeight(): Int {
+        return if (height > 0) height else context.resources.displayMetrics.heightPixels
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if ((w != oldw || h != oldh) && w > 0 && h > 0) {
+            if (lastEntities.isNotEmpty()) {
+                setItems(lastEntities)
+            }
+        }
+    }
+
     /** Çizilecek listeyi günceller, StaticLayout'ları bir kez hesaplar ve yeniden çizer. */
-    fun setItems(list: List<TextEntity>) {
+    fun setItems(list: List<TextEntity>, newStyle: OverlayStyle? = null) {
+        if (newStyle != null) {
+            this.style = newStyle
+            boxPaint.color = newStyle.getEffectiveBackgroundColor()
+            textPaint.color = newStyle.textColor
+        }
+        lastEntities = list
+
+        val screenWidth = getScreenWidth()
+        val screenHeight = getScreenHeight()
+
         drawItems = list.mapNotNull { entity ->
             val origBox = entity.boundingBox ?: return@mapNotNull null
             val text = entity.translatedText
             if (text.isNullOrBlank()) return@mapNotNull null
 
             // 1. Başlangıç yazı boyutu: orijinal kutu yüksekliğinin SIZE_RATIO'si
-            //    (kaynak yazıya yakın boyut için 0.75; MAX_TEXT_SIZE ile sınırlı).
-            var textSize = (origBox.height() * SIZE_RATIO)
-                .coerceIn(MIN_TEXT_SIZE, MAX_TEXT_SIZE)
+            //    ve dışarıdan verilen yazı ölçeği (textScale / fontScale) uygulanır.
+            val scale = style.effectiveTextScale.coerceIn(0.1f, 5.0f)
+            val minTextSize = MIN_TEXT_SIZE * scale
+            val maxTextSize = MAX_TEXT_SIZE * scale
+
+            var textSize = (origBox.height() * SIZE_RATIO * scale)
+                .coerceIn(minTextSize, maxTextSize)
 
             // 2. Metni kutu içi dolguyla yerleştir; satırlar orijinal kutuya
             //    sığmazsa (uzun çeviri) fontu SHRINK_STEP ile kademeli küçült.
@@ -82,39 +136,82 @@ class TranslationOverlayView(context: Context) : View(context) {
                 padY = textSize * 0.15f
                 textPaint.textSize = textSize
                 textPaint.setShadowLayer(textSize / 8f, 0f, 0f, Color.BLACK)
-                val contentWidth = (origBox.width() - 2 * padX).toInt().coerceAtLeast(1)
+                // Ekran sınırlarına sığması için içerik genişliğini ekran genişliğinden fazla yapma
+                val maxAllowedWidth = (screenWidth - 2 * padX).toInt().coerceAtLeast(1)
+                val contentWidth = (origBox.width() - 2 * padX).toInt().coerceIn(1, maxAllowedWidth)
+
                 val candidate = StaticLayout.Builder
                     .obtain(text, 0, text.length, textPaint, contentWidth)
                     .setAlignment(Layout.Alignment.ALIGN_CENTER)
                     .setIncludePad(false)
                     .build()
                 if (candidate.height + 2 * padY <= origBox.height() ||
-                    textSize <= MIN_TEXT_SIZE
+                    textSize <= minTextSize
                 ) {
                     layout = candidate
                     break
                 }
-                textSize = (textSize * SHRINK_STEP).coerceAtLeast(MIN_TEXT_SIZE)
+                textSize = (textSize * SHRINK_STEP).coerceAtLeast(minTextSize)
             }
 
-            // 3. Çizilecek koyu kutu: orijinal yükseklik korunur; metin hâlâ
-            //    sığmıyorsa kutu dikey olarak büyür (taşma olmasın diye) ve
-            //    orijinal kutuya dikey ortalanır.
-            val boxHeight = maxOf(
-                origBox.height().toFloat(),
-                layout.height + 2 * padY
-            )
-            val boxTop = (origBox.centerY() - boxHeight / 2f).coerceAtLeast(0f)
+            // 3. Çizilecek koyu kutu boyutları:
+            //    - Genişlik en az orijinal kutu veya metin genişliği kadar
+            //    - Yükseklik metin sığmıyorsa dikey olarak büyür
+            val boxWidth = maxOf(origBox.width().toFloat(), (layout.width + 2 * padX)).coerceIn(1f, screenWidth.toFloat())
+            val boxHeight = maxOf(origBox.height().toFloat(), (layout.height + 2 * padY)).coerceIn(1f, screenHeight.toFloat())
+
+            // 4. Konumlandırma ve Ekran Sınırlarına Sığdırma (Sağ ve Alt kenar taşmalarını önleme)
+            var left = origBox.left.toFloat()
+            var right = left + boxWidth
+
+            // Sağ kenarı aşıyorsa kutuyu sola kaydırarak ekran içinde tut
+            if (right > screenWidth) {
+                val overflowX = right - screenWidth
+                left -= overflowX
+                right -= overflowX
+            }
+            // Sol kenarın dışına çıkmamasını garanti et
+            if (left < 0f) {
+                left = 0f
+                right = minOf(boxWidth, screenWidth.toFloat())
+            }
+
+            // Dikey merkezleme ve kutu yüksekliği
+            var top = origBox.centerY() - boxHeight / 2f
+            var bottom = top + boxHeight
+
+            // Alt kenarı aşıyorsa kutuyu yukarı kaydırarak ekran içinde tut
+            if (bottom > screenHeight) {
+                val overflowY = bottom - screenHeight
+                top -= overflowY
+                bottom -= overflowY
+            }
+            // Üst kenarın dışına çıkmamasını garanti et
+            if (top < 0f) {
+                top = 0f
+                bottom = minOf(boxHeight, screenHeight.toFloat())
+            }
+
             val drawBox = Rect(
-                origBox.left,
-                boxTop.toInt(),
-                origBox.right,
-                (boxTop + boxHeight).toInt()
+                left.toInt(),
+                top.toInt(),
+                right.toInt(),
+                bottom.toInt()
             )
 
-            // Metin, çizilen kutu içinde dikey/yatay ortalanır.
-            val textLeft = origBox.left + padX
-            val textTop = drawBox.top + (drawBox.height() - layout.height) / 2f
+            // 5. Metin, çizilen kutu içinde yatay ve dikey ortalanır;
+            //    ekran sınırları içinde kalması garanti edilir.
+            val rawTextLeft = drawBox.left + (drawBox.width() - layout.width) / 2f
+            val rawTextTop = drawBox.top + (drawBox.height() - layout.height) / 2f
+
+            val textLeft = rawTextLeft.coerceIn(
+                0f,
+                maxOf(0f, (screenWidth - layout.width).toFloat())
+            )
+            val textTop = rawTextTop.coerceIn(
+                0f,
+                maxOf(0f, (screenHeight - layout.height).toFloat())
+            )
 
             DrawItem(drawBox, textSize, textLeft, textTop, layout)
         }
@@ -145,8 +242,14 @@ class TranslationOverlayView(context: Context) : View(context) {
 
 /**
  * OverlayManager: Ekranın üzerine çeviri sonuçlarını çizen WindowManager yöneticisi.
+ *
+ * @param context Uygulama veya servis context'i
+ * @param style Dışarıdan verilebilen görünüm ayarları (varsayılan: [OverlayStyle])
  */
-class OverlayManager(private val context: Context) {
+class OverlayManager(
+    private val context: Context,
+    var style: OverlayStyle = OverlayStyle()
+) {
 
     // WindowManager servisi
     private val windowManager: WindowManager =
@@ -162,6 +265,17 @@ class OverlayManager(private val context: Context) {
     private var released = false
 
     /**
+     * Overlay görünüm stilini dinamik olarak günceller.
+     */
+    fun updateStyle(newStyle: OverlayStyle) {
+        this.style = newStyle
+        val existing = overlayView
+        if (existing != null) {
+            existing.post { existing.setStyle(newStyle) }
+        }
+    }
+
+    /**
      * Overlay (diğer uygulamaların üzerinde görüntüleme) izninin verilip verilmediğini kontrol eder.
      */
     fun canDrawOverlays(): Boolean {
@@ -173,8 +287,13 @@ class OverlayManager(private val context: Context) {
      * varsa mevcut view'ı günceller. Her zaman UI thread'inde çalışır.
      *
      * @param list Çizilecek çeviri sonuçları (boundingBox + translatedText)
+     * @param customStyle Opsiyonel olarak özel görünüm ayarı
      */
-    fun showTranslations(list: List<TextEntity>) {
+    fun showTranslations(list: List<TextEntity>, customStyle: OverlayStyle? = null) {
+        if (customStyle != null) {
+            this.style = customStyle
+        }
+
         // Servis durmuşsa çizim yapılmaz (geç gelen çeviri sonucu ekrana geri
         // eklenmesin; aksi halde "Durdur"a basılınca metinler ekranda kalır).
         if (released) {
@@ -188,7 +307,7 @@ class OverlayManager(private val context: Context) {
         val existing = overlayView
         if (existing != null) {
             // UI thread'inde emin olmak için post ile güncelle
-            existing.post { existing.setItems(list) }
+            existing.post { existing.setItems(list, this.style) }
             return
         }
 
@@ -209,7 +328,7 @@ class OverlayManager(private val context: Context) {
             PixelFormat.TRANSLUCENT
         )
 
-        val view = TranslationOverlayView(context)
+        val view = TranslationOverlayView(context, this.style)
         view.setItems(list)
 
         try {
