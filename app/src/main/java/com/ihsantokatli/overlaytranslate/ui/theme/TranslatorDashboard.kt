@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.google.mlkit.nl.translate.TranslateLanguage
+import com.ihsantokatli.overlaytranslate.model.TranslationHistoryItem
 import com.ihsantokatli.overlaytranslate.service.ScreenCaptureService
 import com.ihsantokatli.overlaytranslate.ui.theme.OverlayTranslateTheme
 
@@ -47,12 +48,13 @@ private fun languageCodeOf(label: String): String = when (label) {
 private const val PREFS_NAME = "translator_prefs"
 private const val KEY_SOURCE = "sourceLanguage"
 private const val KEY_TARGET = "targetLanguage"
+// Overlay ayarları (durdur/başlat ile uygulanır, değerler kalıcıdır)
+private const val KEY_FONT_SCALE = "overlayFontScale"
+private const val KEY_OPACITY = "overlayOpacity"
+private const val KEY_BG_COLOR = "overlayBgColor"
 
 // Ekranlar arası geçiş için Enum
 enum class DashboardScreen { TRANSLATE, HISTORY, SETTINGS }
-
-// Geçmiş verisi için arayüz modeli (Repository bağlanana kadar UI'da kullanılacak)
-data class TranslationHistoryItem(val sourceText: String, val translatedText: String, val date: String)
 
 @Composable
 fun TranslatorDashboard() {
@@ -70,6 +72,18 @@ fun TranslatorDashboard() {
     }
     var targetLanguage by remember {
         mutableStateOf(prefs.getString(KEY_TARGET, "Türkçe") ?: "Türkçe")
+    }
+
+    // Overlay ayarları: değerler kalıcı (SharedPreferences). Uygulanması için
+    // çevirinin durdurulup yeniden başlatılması gerekir (servise Intent ile geçer).
+    var fontScale by remember {
+        mutableStateOf(prefs.getFloat(KEY_FONT_SCALE, 1f))
+    }
+    var overlayOpacity by remember {
+        mutableStateOf(prefs.getFloat(KEY_OPACITY, 0.8f))
+    }
+    var selectedBgColor by remember {
+        mutableStateOf(prefs.getString(KEY_BG_COLOR, "Koyu") ?: "Koyu")
     }
 
     var sourceExpanded by remember { mutableStateOf(false) }
@@ -91,6 +105,10 @@ fun TranslatorDashboard() {
                 putExtra(ScreenCaptureService.EXTRA_PERMISSION_DATA, permissionData)
                 putExtra(ScreenCaptureService.EXTRA_SOURCE_LANGUAGE, languageCodeOf(sourceLanguage))
                 putExtra(ScreenCaptureService.EXTRA_TARGET_LANGUAGE, languageCodeOf(targetLanguage))
+                // Overlay görünüm ayarları (başlatma anında uygulanır)
+                putExtra(ScreenCaptureService.EXTRA_FONT_SCALE, fontScale)
+                putExtra(ScreenCaptureService.EXTRA_OPACITY, overlayOpacity)
+                putExtra(ScreenCaptureService.EXTRA_BG_COLOR, selectedBgColor)
             }
             context.startForegroundService(serviceIntent)
         }
@@ -135,13 +153,8 @@ fun TranslatorDashboard() {
     // YENİ EKLENEN UI STATE'LERİ (Geçmiş ve Ayarlar İçin)
     var currentScreen by remember { mutableStateOf(DashboardScreen.TRANSLATE) }
 
-    // Geçmiş verisi (Şimdilik boş, repository'den dolacak)
-    val historyItems = remember { mutableStateListOf<TranslationHistoryItem>() }
-
-    // Ayar verileri (Repository bağlanana kadar state'te tutuluyor)
-    var fontScale by remember { mutableStateOf(1f) }
-    var overlayOpacity by remember { mutableStateOf(0.8f) }
-    var selectedBgColor by remember { mutableStateOf("Koyu") }
+    // Geçmiş verisi servis tarafından üretilir ve StateFlow ile buraya akar.
+    val historyItems by ScreenCaptureService.history.collectAsState()
 
     Scaffold(
         bottomBar = {
@@ -288,11 +301,20 @@ fun TranslatorDashboard() {
 
                 DashboardScreen.SETTINGS -> SettingsScreen(
                     fontScale = fontScale,
-                    onFontScaleChange = { fontScale = it },
+                    onFontScaleChange = {
+                        fontScale = it
+                        prefs.edit().putFloat(KEY_FONT_SCALE, it).apply()
+                    },
                     opacity = overlayOpacity,
-                    onOpacityChange = { overlayOpacity = it },
+                    onOpacityChange = {
+                        overlayOpacity = it
+                        prefs.edit().putFloat(KEY_OPACITY, it).apply()
+                    },
                     selectedColor = selectedBgColor,
-                    onColorChange = { selectedBgColor = it }
+                    onColorChange = {
+                        selectedBgColor = it
+                        prefs.edit().putString(KEY_BG_COLOR, it).apply()
+                    }
                 )
             }
         }
@@ -364,6 +386,15 @@ fun SettingsScreen(
                 )
             }
         }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // Ayarlar servise yalnızca başlatma anında geçtiği için kullanıcı bilgilendirilir.
+        Text(
+            text = "Değişiklikler, çeviriyi durdurup yeniden başlattığınızda uygulanır.",
+            fontSize = 12.sp,
+            color = Color.Gray
+        )
     }
 }
 
