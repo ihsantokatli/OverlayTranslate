@@ -57,13 +57,15 @@ class TranslationOverlayView(
     // Metnin arkasındaki yarı opak koyu kutu boyası
     private val boxPaint = Paint().apply {
         style = Paint.Style.FILL
-        color = style.getEffectiveBackgroundColor()
+        // `apply` bloğunda `style` Paint'in kendi alanına çözümlenir; view'ın
+        // stilini açıkça belirtmek gerekir.
+        color = this@TranslationOverlayView.style.getEffectiveBackgroundColor()
     }
 
     // Çeviri metnini çizen boya. Okunabilirlik için koyu gölge katmanı eklenir
     // (koyu zemin üzerinde kenarlıklı/outline efekti verir).
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = style.textColor
+        color = this@TranslationOverlayView.style.textColor
         typeface = Typeface.DEFAULT_BOLD
     }
 
