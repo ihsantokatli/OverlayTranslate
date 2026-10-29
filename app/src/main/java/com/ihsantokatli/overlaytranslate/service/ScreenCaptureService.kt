@@ -92,6 +92,35 @@ class ScreenCaptureService : Service() {
         @Volatile
         private var historyLoaded = false
 
+        /**
+         * Kayıtlı geçmişi bir kez diskten okur. Servis başlatıldığında ve
+         * Geçmiş ekranı açıldığında çağrılabilir; ikinci çağrı hiçbir şey yapmaz.
+         * Okuma başarısız olursa boş listeyle devam edilir.
+         */
+        fun loadHistoryIfNeeded(context: Context) {
+            if (historyLoaded) return
+            historyLoaded = true
+
+            val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_HISTORY, null) ?: return
+
+            runCatching {
+                val array = JSONArray(raw)
+                val list = ArrayList<TranslationHistoryItem>(array.length())
+                for (i in 0 until array.length()) {
+                    val item = array.getJSONObject(i)
+                    list.add(
+                        TranslationHistoryItem(
+                            sourceText = item.getString("sourceText"),
+                            translatedText = item.getString("translatedText"),
+                            date = item.getString("date")
+                        )
+                    )
+                }
+                _history.value = list
+            }.onFailure { Log.w(TAG, "Geçmiş okunamadı", it) }
+        }
+
         private const val RATE_LIMIT_MS = 5000L
         private var lastErrorShownAt = 0L
 
@@ -250,7 +279,7 @@ class ScreenCaptureService : Service() {
         )
 
         // Geçmiş yalnızca ilk başlatmada diskten okunur.
-        ensureHistoryLoaded()
+        loadHistoryIfNeeded(this)
 
         if (!displayListenerRegistered) {
             displayManager.registerDisplayListener(displayListener, mainHandler)
@@ -665,34 +694,6 @@ class ScreenCaptureService : Service() {
             backgroundAlpha = alpha,
             textColor = textColor
         )
-    }
-
-    /**
-     * Kayıtlı geçmişi bir kez diskten okur. Okuma başarısız olursa
-     * uygulama boş listeyle devam eder (eski veri korunur).
-     */
-    private fun ensureHistoryLoaded() {
-        if (historyLoaded) return
-        historyLoaded = true
-
-        val raw = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_HISTORY, null) ?: return
-
-        runCatching {
-            val array = JSONArray(raw)
-            val list = ArrayList<TranslationHistoryItem>(array.length())
-            for (i in 0 until array.length()) {
-                val item = array.getJSONObject(i)
-                list.add(
-                    TranslationHistoryItem(
-                        sourceText = item.getString("sourceText"),
-                        translatedText = item.getString("translatedText"),
-                        date = item.getString("date")
-                    )
-                )
-            }
-            _history.value = list
-        }.onFailure { Log.w(TAG, "Geçmiş okunamadı", it) }
     }
 
     /**
