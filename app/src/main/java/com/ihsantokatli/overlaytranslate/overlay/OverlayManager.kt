@@ -199,10 +199,34 @@ class TranslationOverlayView(
                 bottom.toInt()
             )
 
-            // 5. Metin, çizilen kutu içinde yatay ve dikey ortalanır;
-            //    ekran sınırları içinde kalması garanti edilir.
+            // 5. Metin, çizilen kutu içinde yatay ve dikey ortalanır.
+            //    Dikeyde em kutusu (ascent+descent) değil, gerçek glif (mürekkep)
+            //    sınırları ortalanır. StaticLayout yüksekliği ascent/descent payını
+            //    da kapsadığı için yalnızca onu ortalayınca metin, orijinal OCR
+            //    kutusuna göre birkaç piksel aşağıda kalıyordu.
+            val inkBounds = Rect()
+            var inkTop = Float.MAX_VALUE
+            var inkBottom = -Float.MAX_VALUE
+            for (line in 0 until layout.lineCount) {
+                val lineStart = layout.getLineStart(line)
+                val lineEnd = layout.getLineVisibleEnd(line)
+                if (lineEnd <= lineStart) continue
+                val lineText = text.substring(lineStart, lineEnd)
+                if (lineText.isBlank()) continue
+                textPaint.getTextBounds(lineText, 0, lineText.length, inkBounds)
+                val baseline = layout.getLineBaseline(line).toFloat()
+                inkTop = minOf(inkTop, baseline + inkBounds.top)
+                inkBottom = maxOf(inkBottom, baseline + inkBounds.bottom)
+            }
+
             val rawTextLeft = drawBox.left + (drawBox.width() - layout.width) / 2f
-            val rawTextTop = drawBox.top + (drawBox.height() - layout.height) / 2f
+            val rawTextTop = if (inkBottom > inkTop) {
+                // Mürekkep yüksekliğini kutuya ortala, sonra layout'u bu ofsete taşı.
+                drawBox.top + (drawBox.height() - (inkBottom - inkTop)) / 2f - inkTop
+            } else {
+                // Ölçüm yapılamadıysa em kutusuna göre ortala.
+                drawBox.top + (drawBox.height() - layout.height) / 2f
+            }
 
             val textLeft = rawTextLeft.coerceIn(
                 0f,
