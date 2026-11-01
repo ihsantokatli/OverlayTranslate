@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
@@ -16,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Point
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -27,8 +29,11 @@ import android.util.Log
 import android.view.Display
 import android.view.Surface
 import com.google.mlkit.nl.translate.TranslateLanguage
+import com.ihsantokatli.overlaytranslate.model.TextEntity
+import com.ihsantokatli.overlaytranslate.model.TranslationHistoryItem
 import com.ihsantokatli.overlaytranslate.ocr.OcrManager
 import com.ihsantokatli.overlaytranslate.overlay.OverlayManager
+import com.ihsantokatli.overlaytranslate.overlay.OverlayStyle
 import com.ihsantokatli.overlaytranslate.translation.TranslationManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +46,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 import android.os.Binder
 import kotlinx.coroutines.flow.collect
@@ -53,23 +63,70 @@ class ScreenCaptureService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val FRAME_INTERVAL_MS = 500L
         private const val MAX_SHOWN_ENTRIES = 200
+        private const val MAX_TRANSLATION_CACHE = 500
 
         private const val PREVIEW_WIDTH = 64
         private const val PREVIEW_HEIGHT = 36
         private const val CHANGE_THRESHOLD = 8.0f
         private const val HIDE_DELAY_MS = 120L
-        private const val CAPTURE_TIMEOUT_MS = 1500L
+        private const val CAPTURE_TIMEOUT_MS = 600L
 
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_PERMISSION_DATA = "permissionData"
         const val EXTRA_SOURCE_LANGUAGE = "sourceLanguage"
         const val EXTRA_TARGET_LANGUAGE = "targetLanguage"
 
+        // Overlay görünüm ayarları (durdur/başlat ile uygulanır)
+        const val EXTRA_FONT_SCALE = "fontScale"
+        const val EXTRA_OPACITY = "opacity"
+        const val EXTRA_BG_COLOR = "bgColor"
+
+        // Geçmiş kayıtları: sınırlı sayıda, SharedPreferences'ta JSON olarak
+        private const val MAX_HISTORY_ENTRIES = 100
+        const val PREFS_NAME = "translator_prefs"
+        private const val KEY_HISTORY = "translationHistory"
+
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning
 
         private val _statusMessage = MutableStateFlow<String?>(null)
         val statusMessage: StateFlow<String?> = _statusMessage
+
+        // En yeni kayıt başta olacak şekilde tutulur; UI doğrudan dinler.
+        private val _history = MutableStateFlow<List<TranslationHistoryItem>>(emptyList())
+        val history: StateFlow<List<TranslationHistoryItem>> = _history
+
+        @Volatile
+        private var historyLoaded = false
+
+        /**
+         * Kayıtlı geçmişi bir kez diskten okur. Servis başlatıldığında ve
+         * Geçmiş ekranı açıldığında çağrılabilir; ikinci çağrı hiçbir şey yapmaz.
+         * Okuma başarısız olursa boş listeyle devam edilir.
+         */
+        fun loadHistoryIfNeeded(context: Context) {
+            if (historyLoaded) return
+            historyLoaded = true
+
+            val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_HISTORY, null) ?: return
+
+            runCatching {
+                val array = JSONArray(raw)
+                val list = ArrayList<TranslationHistoryItem>(array.length())
+                for (i in 0 until array.length()) {
+                    val item = array.getJSONObject(i)
+                    list.add(
+                        TranslationHistoryItem(
+                            sourceText = item.getString("sourceText"),
+                            translatedText = item.getString("translatedText"),
+                            date = item.getString("date")
+                        )
+                    )
+                }
+                _history.value = list
+            }.onFailure { Log.w(TAG, "Geçmiş okunamadı", it) }
+        }
 
         private const val RATE_LIMIT_MS = 5000L
         private var lastErrorShownAt = 0L
@@ -144,7 +201,9 @@ class ScreenCaptureService : Service() {
 
     private var lastFrameEnd = 0L
 
-    private val shownTranslations = mutableSetOf<String>()
+    // Kaynak metin -> çeviri. Ekrandaki tüm bloklar her karede çizildiği için
+    // aynı metin tekrar çevrilmez; çeviri buradan anında gelir.
+    private val translationCache = LinkedHashMap<String, String>()
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -246,6 +305,9 @@ class ScreenCaptureService : Service() {
             Handler(Looper.getMainLooper())
         )
 
+        // Geçmiş yalnızca ilk başlatmada diskten okunur.
+        loadHistoryIfNeeded(this)
+
         if (!displayListenerRegistered) {
             displayManager.registerDisplayListener(displayListener, mainHandler)
             displayListenerRegistered = true
@@ -259,7 +321,7 @@ class ScreenCaptureService : Service() {
         ocrManager = OcrManager()
         ocrManager.setLanguage(sourceLang)
 
-        overlayManager = OverlayManager(applicationContext)
+        overlayManager = OverlayManager(applicationContext, buildOverlayStyle(intent))
 
         translationManager = TranslationManager(sourceLang, targetLang)
 
@@ -506,7 +568,7 @@ class ScreenCaptureService : Service() {
         isProcessing = false
         lastPreview = null
         overlayRects = emptyList()
-        shownTranslations.clear()
+        translationCache.clear()
         lastRun = 0L
         lastFrameEnd = 0L
         if (::overlayManager.isInitialized && overlayManager.isOverlayShowing()) {
@@ -536,6 +598,8 @@ class ScreenCaptureService : Service() {
                 lastRun = SystemClock.elapsedRealtime()
 
                 val bitmap = image.toBitmapOrNull() ?: run {
+                    // Kare alınamadı; overlay gizli kalmasın.
+                    overlayManager.setVisible(true)
                     captureState = CaptureState.IDLE
                     isProcessing = false
                     return
@@ -547,7 +611,8 @@ class ScreenCaptureService : Service() {
                     overlayManager.setVisible(true)
                     return
                 }
-
+                
+                overlayManager.setVisible(true)
                 bitmap.recycle()
             }
             CaptureState.IDLE -> {
@@ -586,11 +651,12 @@ class ScreenCaptureService : Service() {
                 "kareler arası bekleme=${convertMs}ms"
         )
 
-        fun finishFrame(redraw: List<com.ihsantokatli.overlaytranslate.model.TextEntity>?) {
+        fun finishFrame(redraw: List<TextEntity>?) {
             if (generation != captureGeneration) return
             if (redraw != null) {
                 overlayManager.showTranslations(redraw)
                 overlayRects = redraw.mapNotNull { it.boundingBox }
+                appendHistory(redraw)
             }
             overlayManager.setVisible(true)
             lastPreview = preview
@@ -613,26 +679,29 @@ class ScreenCaptureService : Service() {
                     Log.d("OCR", "${entity.originalText} -> ${entity.boundingBox}")
                 }
 
-                val fresh = entities.filter {
-                    it.originalText.trim() !in shownTranslations
-                }
-
-                if (fresh.isEmpty()) {
-                    bitmap.recycle()
-                    finishFrame(null)
-                    return@recognize
-                }
-
                 val translateStart = SystemClock.elapsedRealtime()
                 scope.launch {
-                    val translated = fresh.map { e ->
-                        val t = runCatching {
-                            translationManager.translate(e.originalText)
+                    // Ekrandaki tüm bloklar çevrilip çizilir; önbellekte olanlar
+                    // tekrar çevrilmez. Önceki sürümde yalnızca "yeni" bloklar
+                    // çizildiği için her karede eski çeviriler kayboluyor,
+                    // metinler sabit durmuyordu.
+                    val translated = entities.map { entity ->
+                        val key = entity.originalText.trim()
+                        val cached = translationCache[key]
+                        val t = cached ?: runCatching {
+                            translationManager.translate(entity.originalText)
                         }.onFailure { ex ->
                             Log.e(TAG, "Çeviri hatası", ex)
                             setStatus("Çeviri hatası", isError = true)
-                        }.getOrNull()
-                        val updated = e.copy(translatedText = t)
+                        }.getOrNull()?.also { result ->
+                            if (key.isNotEmpty()) {
+                                if (translationCache.size >= MAX_TRANSLATION_CACHE) {
+                                    translationCache.clear()
+                                }
+                                translationCache[key] = result
+                            }
+                        }
+                        val updated = entity.copy(translatedText = t)
                         Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
                         updated
                     }
@@ -644,13 +713,6 @@ class ScreenCaptureService : Service() {
                         "Çeviri süresi=${translateMs}ms, " +
                             "toplam kare süresi=${totalMs}ms"
                     )
-
-                    translated.forEach { e ->
-                        e.translatedText?.trim()?.let { shownTranslations.add(it) }
-                    }
-                    if (shownTranslations.size > MAX_SHOWN_ENTRIES) {
-                        shownTranslations.clear()
-                    }
 
                     bitmap.recycle()
                     if (generation != captureGeneration) return@launch
@@ -664,6 +726,85 @@ class ScreenCaptureService : Service() {
             }
         )
     }
+
+    /**
+     * Intent ile gelen ayarlardan overlay stilini üretir.
+     * "Koyu"/"Mavi"/"Açık" seçenekleri arka plan ve yazı rengini birlikte belirler.
+     */
+    private fun buildOverlayStyle(intent: Intent?): OverlayStyle {
+        val fontScale = intent?.getFloatExtra(EXTRA_FONT_SCALE, 1f) ?: 1f
+        val alpha = intent?.getFloatExtra(
+            EXTRA_OPACITY,
+            OverlayStyle.DEFAULT_BACKGROUND_ALPHA
+        ) ?: OverlayStyle.DEFAULT_BACKGROUND_ALPHA
+        val colorName = intent?.getStringExtra(EXTRA_BG_COLOR)
+
+        val backgroundColor = when (colorName) {
+            "Mavi" -> Color.parseColor("#1E3A5F")
+            "Açık" -> Color.parseColor("#F2F2F2")
+            else -> OverlayStyle.DEFAULT_BACKGROUND_COLOR
+        }
+        val textColor = if (colorName == "Açık") Color.parseColor("#1E1E2E") else Color.WHITE
+
+        return OverlayStyle(
+            fontScale = fontScale,
+            backgroundColor = backgroundColor,
+            backgroundAlpha = alpha,
+            textColor = textColor
+        )
+    }
+
+    /**
+     * Yeni çeviri çiftlerini geçmişe ekler. Aynı kaynak+çeviri ikilisi
+     * tekrar eklenmez; liste en fazla [MAX_HISTORY_ENTRIES] kayıt tutar.
+     */
+    private fun appendHistory(entities: List<TextEntity>) {
+        val additions = entities.mapNotNull { entity ->
+            val source = entity.originalText.trim()
+            val translated = entity.translatedText?.trim()
+            if (source.isEmpty() || translated.isNullOrEmpty()) {
+                null
+            } else {
+                TranslationHistoryItem(source, translated, formatNow())
+            }
+        }
+        if (additions.isEmpty()) return
+
+        val existing = _history.value
+        val fresh = additions.filter { candidate ->
+            existing.none {
+                it.sourceText == candidate.sourceText &&
+                    it.translatedText == candidate.translatedText
+            }
+        }
+        if (fresh.isEmpty()) return
+
+        val updated = (fresh + existing).take(MAX_HISTORY_ENTRIES)
+        _history.value = updated
+        persistHistory(updated)
+    }
+
+    private fun persistHistory(items: List<TranslationHistoryItem>) {
+        runCatching {
+            val array = JSONArray()
+            items.forEach { item ->
+                array.put(
+                    JSONObject().apply {
+                        put("sourceText", item.sourceText)
+                        put("translatedText", item.translatedText)
+                        put("date", item.date)
+                    }
+                )
+            }
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_HISTORY, array.toString())
+                .apply()
+        }.onFailure { Log.w(TAG, "Geçmiş kaydedilemedi", it) }
+    }
+
+    private fun formatNow(): String =
+        SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date())
 
     private fun Image.toBitmapOrNull(): Bitmap? {
         val convertStart = SystemClock.elapsedRealtime()
