@@ -36,8 +36,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import android.os.Binder
+import kotlinx.coroutines.flow.collect
 
 class ScreenCaptureService : Service() {
 
@@ -45,7 +51,7 @@ class ScreenCaptureService : Service() {
         private const val TAG = "ScreenCaptureService"
         private const val CHANNEL_ID = "screen_capture_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val FRAME_INTERVAL_MS = 1000L
+        private const val FRAME_INTERVAL_MS = 500L
         private const val MAX_SHOWN_ENTRIES = 200
 
         private const val PREVIEW_WIDTH = 64
@@ -82,6 +88,14 @@ class ScreenCaptureService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private val frameChannel = Channel<Bitmap>(
+        capacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        onUndeliveredElement = { bitmap -> bitmap.recycle() }
+    )
+
+    val frames: Flow<Bitmap> = frameChannel.receiveAsFlow()
 
     private lateinit var ocrManager: OcrManager
 
@@ -126,6 +140,7 @@ class ScreenCaptureService : Service() {
     }
 
     private var lastRun = 0L
+    private var lastFlowFrameAt = 0L
 
     private var lastFrameEnd = 0L
 
@@ -190,6 +205,15 @@ class ScreenCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        scope.launch {
+            frames.collect { bitmap ->
+                if (captureState == CaptureState.PROCESSING) {
+                    processFrame(bitmap, buildPreview(bitmap), captureGeneration)
+                } else {
+                    bitmap.recycle()
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -256,7 +280,13 @@ class ScreenCaptureService : Service() {
         return START_NOT_STICKY
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    private val binder = LocalBinder()
+
+    inner class LocalBinder : Binder() {
+        fun getService(): ScreenCaptureService = this@ScreenCaptureService
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
         releaseCaptureResources()
@@ -266,6 +296,8 @@ class ScreenCaptureService : Service() {
         }
         mediaProjection = null
 
+        frameChannel.close()
+        frameChannel.tryReceive().getOrNull()?.recycle()
         scope.cancel()
         mainHandler.removeCallbacks(finishHiding)
         mainHandler.removeCallbacks(captureTimeout)
@@ -367,6 +399,22 @@ class ScreenCaptureService : Service() {
         ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2).apply {
             setOnImageAvailableListener({ reader -> onImageAvailable(reader) }, mainHandler)
         }
+
+    private fun publishFrame(bitmap: Bitmap): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastFlowFrameAt < FRAME_INTERVAL_MS) return false
+
+        val frameCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return false
+        val result = frameChannel.trySend(frameCopy)
+
+        if (result.isSuccess) {
+            lastFlowFrameAt = now
+            return true
+        }
+
+        frameCopy.recycle()
+        return false
+    }
 
     @Suppress("DEPRECATION")
     private fun getCurrentDisplaySize(): CaptureSize? {
@@ -492,7 +540,15 @@ class ScreenCaptureService : Service() {
                     isProcessing = false
                     return
                 }
-                processFrame(bitmap, buildPreview(bitmap), captureGeneration)
+                if (!publishFrame(bitmap)) {
+                    bitmap.recycle()
+                    captureState = CaptureState.IDLE
+                    isProcessing = false
+                    overlayManager.setVisible(true)
+                    return
+                }
+
+                bitmap.recycle()
             }
             CaptureState.IDLE -> {
                 val now = SystemClock.elapsedRealtime()
