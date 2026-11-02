@@ -6,17 +6,30 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import com.ihsantokatli.overlaytranslate.model.TextEntity
+import com.ihsantokatli.overlaytranslate.model.TranslatedEntity
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
  * On-Device (Cihaz İçi) Çeviri Motoru Yönetici Sınıfı.
  *
- * Google ML Kit Translate kütüphanesini kullanır.
+ * Google ML Kit Translate kütüphanesini kullanır:
  * - En fazla 500 kayıt tutan bir LRU (Least Recently Used) önbellek barındırır.
  * - Aynı metin için eşzamanlı gelen çeviri isteklerini tek bir ML Kit çağrısında birleştirir (In-flight deduplication / Single-flight).
  * - Başarısız çeviriler önbelleğe yazılmaz; sonraki çağrıların tekrar deneyebilmesi için bekleme listesinden çıkarılır.
+ * - OCR modülünden gelen Flow<List<TextEntity>> akışını dinler; UI thread'i bloklamadan (Dispatchers.Default/IO)
+ *   asenkron olarak çevirir ve orijinal koordinatları koruyarak Flow<List<TranslatedEntity>> olarak Overlay modülüne sunar.
  */
 class TranslationManager(
     private var sourceLanguage: String = TranslateLanguage.ENGLISH,
@@ -50,6 +63,9 @@ class TranslationManager(
 
     // ML Kit Çevirici nesnesi
     private var translator: Translator
+
+    // Yöneticinin kapatılıp kapatılmadığını takip eden bayrak
+    private var isClosed = false
 
     init {
         translator = createTranslator(sourceLanguage, targetLanguage)
@@ -109,7 +125,8 @@ class TranslationManager(
         }
         val conditions = conditionsBuilder.build()
 
-        translator.downloadModelIfNeeded(conditions)
+        val activeTranslator = synchronized(lock) { translator }
+        activeTranslator.downloadModelIfNeeded(conditions)
             .addOnSuccessListener {
                 onSuccess()
             }
@@ -129,7 +146,8 @@ class TranslationManager(
             }
             val conditions = conditionsBuilder.build()
 
-            translator.downloadModelIfNeeded(conditions)
+            val activeTranslator = synchronized(lock) { translator }
+            activeTranslator.downloadModelIfNeeded(conditions)
                 .addOnSuccessListener {
                     if (continuation.isActive) continuation.resume(true)
                 }
@@ -203,17 +221,94 @@ class TranslationManager(
     }
 
     /**
+     * OCR modülünden gelen Flow<List<TextEntity>> akışını dinler.
+     * UI thread'i bloklamamak için Coroutines (Dispatchers.Default veya IO) ile asenkron çevirir.
+     *
+     * Her metin için öncelikle 3. haftada kurulan 500 eleman sınırlı LRU Cache kontrol edilir:
+     * - Cache'te varsa anında oradan alınır (gereksiz ML Kit çağrısı yapılmaz).
+     * - Yoksa ML Kit Translation ile çevrilip LRU Cache'e eklenir.
+     * - Orijinal metnin Rect koordinatları korunarak TranslatedEntity(original, translated, rect)
+     *   oluşturulur ve Overlay modülü için Flow olarak yayınlanır.
+     *
+     * @param sourceFlow OCR modülünden akan TextEntity listesi akışı
+     * @param dispatcher Asenkron işlemlerin çalışacağı CoroutineDispatcher (Varsayılan: Dispatchers.Default)
+     * @return Orijinal koordinatları korunmuş TranslatedEntity listelerinden oluşan Flow akışı
+     */
+    fun translateFlow(
+        sourceFlow: Flow<List<TextEntity>>,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default
+    ): Flow<List<TranslatedEntity>> = sourceFlow
+        .map { entities ->
+            translateEntities(entities, dispatcher)
+        }
+        .flowOn(dispatcher)
+
+    /**
+     * translateFlow için alternatif çağırma fonksiyonu.
+     */
+    fun translate(
+        sourceFlow: Flow<List<TextEntity>>,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default
+    ): Flow<List<TranslatedEntity>> = translateFlow(sourceFlow, dispatcher)
+
+    /**
+     * Verilen TextEntity listesindeki her bir metni arka planda asenkron ve eşzamanlı olarak çevirir.
+     * Orijinal Rect koordinatlarını koruyarak TranslatedEntity listesi döndürür.
+     *
+     * @param entities Çevrilecek TextEntity listesi
+     * @param dispatcher Asenkron coroutine'lerin çalışacağı CoroutineDispatcher
+     * @return Orijinal koordinatları korunmuş TranslatedEntity listesi
+     */
+    suspend fun translateEntities(
+        entities: List<TextEntity>,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default
+    ): List<TranslatedEntity> = withContext(dispatcher) {
+        if (entities.isEmpty()) return@withContext emptyList()
+
+        coroutineScope {
+            entities.map { entity ->
+                async {
+                    val original = entity.originalText
+                    val trimmed = original.trim()
+                    val translated = if (trimmed.isEmpty()) {
+                        ""
+                    } else {
+                        try {
+                            translate(trimmed)
+                        } catch (e: Exception) {
+                            // Çeviri hatasında akışın kopmaması için varsa mevcut çeviri veya orijinal metin korunur
+                            entity.translatedText ?: original
+                        }
+                    }
+                    TranslatedEntity(
+                        original = original,
+                        translated = translated,
+                        rect = entity.boundingBox
+                    )
+                }
+            }.awaitAll()
+        }
+    }
+
+    /**
      * Hem callback hem suspend fonksiyonlarının kullandığı ortak çeviri, önbellek ve birleştirme mekanizması.
      */
     private fun translateInternal(trimmedText: String, callback: TranslationCallback) {
         var cachedResult: String? = null
         var shouldStartTranslation = false
+        val activeTranslator: Translator
 
         synchronized(lock) {
-            // 1. Önbellek kontrolü
+            if (isClosed) {
+                callback.onError(IllegalStateException("TranslationManager kapatıldı."))
+                return
+            }
+            activeTranslator = translator
+
+            // 1. Önbellek kontrolü (LRU Cache)
             cachedResult = translationCache.get(trimmedText)
             if (cachedResult == null) {
-                // 2. Devam eden bir istek var mı kontrolü
+                // 2. Devam eden bir istek var mı kontrolü (In-flight deduplication)
                 val pending = inFlightRequests[trimmedText]
                 if (pending != null) {
                     // Aynı metin şu anda çevriliyor; sonucu paylaşmak için listeye ekle
@@ -236,10 +331,14 @@ class TranslationManager(
 
         // Kilit dışı: İlk istek ise ML Kit çeviri işlemini başlat
         if (shouldStartTranslation) {
-            translator.translate(trimmedText)
+            activeTranslator.translate(trimmedText)
                 .addOnSuccessListener { translatedText ->
                     val waiters: List<TranslationCallback>
                     synchronized(lock) {
+                        // Eğer bu işlem sürerken dil değiştiyse veya manager kapatıldıysa eski sonucu yoksay
+                        if (isClosed || translator !== activeTranslator) {
+                            return@addOnSuccessListener
+                        }
                         // Başarılı sonucu LRU önbelleğe yaz (maks 500 kayıt)
                         translationCache.put(trimmedText, translatedText)
                         // Bekleyenler listesinden çıkar
@@ -255,6 +354,9 @@ class TranslationManager(
                 .addOnFailureListener { exception ->
                     val waiters: List<TranslationCallback>
                     synchronized(lock) {
+                        if (isClosed || translator !== activeTranslator) {
+                            return@addOnFailureListener
+                        }
                         // Başarısız çeviriler cache'e YAZILMAZ.
                         // Sonraki çağrının yeniden deneyebilmesi için istek bekleme listesinden çıkarılır.
                         waiters = inFlightRequests.remove(trimmedText).orEmpty()
@@ -302,6 +404,8 @@ class TranslationManager(
     fun close() {
         val waitersToCancel: List<TranslationCallback>
         synchronized(lock) {
+            if (isClosed) return
+            isClosed = true
             translator.close()
             translationCache.evictAll()
             waitersToCancel = inFlightRequests.values.flatten()
@@ -315,3 +419,18 @@ class TranslationManager(
         }
     }
 }
+
+/**
+ * Flow<List<TextEntity>> akışı üzerinde zincirleme (chaining) çağrı için uzantı fonksiyonu.
+ *
+ * Örnek kullanım:
+ * ocrTextEntitiesFlow
+ *     .translateWith(translationManager, Dispatchers.Default)
+ *     .collect { translatedList ->
+ *         overlayManager.showTranslations(...)
+ *     }
+ */
+fun Flow<List<TextEntity>>.translateWith(
+    translationManager: TranslationManager,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default
+): Flow<List<TranslatedEntity>> = translationManager.translateFlow(this, dispatcher)
