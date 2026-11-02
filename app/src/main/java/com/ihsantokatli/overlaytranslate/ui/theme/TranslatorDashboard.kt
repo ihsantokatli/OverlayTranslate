@@ -155,7 +155,9 @@ fun TranslatorDashboard() {
 
     // Geçmiş verisi servis tarafından üretilir ve StateFlow ile buraya akar.
     // Uygulama açılırken diskteki kayıtlar bir kez yüklenir.
-    remember { ScreenCaptureService.loadHistoryIfNeeded(context) }
+    LaunchedEffect(Unit) {
+        ScreenCaptureService.loadHistoryIfNeeded(context)
+    }
     val historyItems by ScreenCaptureService.history.collectAsState()
 
     Scaffold(
@@ -282,7 +284,10 @@ fun TranslatorDashboard() {
                                 if (!isRunning) {
                                     startCapture()
                                 } else {
-                                    context.stopService(Intent(context, ScreenCaptureService::class.java))
+                                    val stopIntent = Intent(context, ScreenCaptureService::class.java).apply {
+                                        action = "ACTION_STOP"
+                                    }
+                                    context.startService(stopIntent)
                                 }
                             },
                             modifier = Modifier.fillMaxWidth().height(60.dp),
