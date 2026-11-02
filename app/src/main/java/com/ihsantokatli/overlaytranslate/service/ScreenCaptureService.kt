@@ -30,6 +30,8 @@ import android.view.Display
 import android.view.Surface
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.ihsantokatli.overlaytranslate.model.TextEntity
+import com.ihsantokatli.overlaytranslate.model.TranslatedEntity
+import com.ihsantokatli.overlaytranslate.model.toTranslatedEntity
 import com.ihsantokatli.overlaytranslate.model.TranslationHistoryItem
 import com.ihsantokatli.overlaytranslate.ocr.OcrManager
 import com.ihsantokatli.overlaytranslate.overlay.OverlayManager
@@ -89,6 +91,10 @@ class ScreenCaptureService : Service() {
         // En yeni kayıt başta olacak şekilde tutulur; UI doğrudan dinler.
         private val _history = MutableStateFlow<List<TranslationHistoryItem>>(emptyList())
         val history: StateFlow<List<TranslationHistoryItem>> = _history
+
+        // Bilal'den veya çeviri motorundan akan canlı çeviri akışı (Flow<List<TranslatedEntity>>)
+        private val _translatedEntities = MutableStateFlow<List<TranslatedEntity>>(emptyList())
+        val translatedEntities: StateFlow<List<TranslatedEntity>> = _translatedEntities
 
         @Volatile
         private var historyLoaded = false
@@ -298,6 +304,8 @@ class ScreenCaptureService : Service() {
         ocrManager.setLanguage(sourceLang)
 
         overlayManager = OverlayManager(applicationContext, buildOverlayStyle(intent))
+        // Canlı Flow<List<TranslatedEntity>> akışını dinlemeye başla
+        overlayManager.observeTranslations(_translatedEntities, scope)
 
         translationManager = TranslationManager(sourceLang, targetLang)
 
@@ -600,6 +608,8 @@ class ScreenCaptureService : Service() {
 
         fun finishFrame(redraw: List<TextEntity>?) {
             if (generation != captureGeneration) return
+            val translatedList = redraw?.map { it.toTranslatedEntity() } ?: emptyList()
+            _translatedEntities.value = translatedList
             if (redraw != null) {
                 overlayManager.showTranslations(redraw)
                 overlayRects = redraw.mapNotNull { it.boundingBox }
