@@ -78,10 +78,11 @@ class ScreenCaptureService : Service() {
         private const val PREVIEW_WIDTH = 64
         private const val PREVIEW_HEIGHT = 36
         private const val CHANGE_THRESHOLD = 10.0f
-        private const val HIDE_DELAY_MS = 120L
-        private const val CAPTURE_TIMEOUT_MS = 600L
+        private const val CAPTURE_TIMEOUT_MS = 300L
+        // Gizleme anından en fazla bu kadar önce üretilmiş kare "eski" sayılır.
+        private const val MAX_STALE_FRAME_NANOS = 500_000_000L
         // Değişim algılarken overlay'in gölge/kenar payı için genişletme (piksel).
-        private const val OVERLAY_MARGIN_PX = 24
+        private const val OVERLAY_MARGIN_PX = 48
 
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_PERMISSION_DATA = "permissionData"
@@ -189,7 +190,7 @@ class ScreenCaptureService : Service() {
     @Volatile
     private var isProcessing = false
 
-    private enum class CaptureState { IDLE, HIDING, CAPTURING, PROCESSING }
+    private enum class CaptureState { IDLE, CAPTURING, PROCESSING }
 
     private data class CaptureSize(
         val width: Int,
@@ -206,17 +207,19 @@ class ScreenCaptureService : Service() {
     private var overlayRects: List<Rect> = emptyList()
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val finishHiding = Runnable {
-        if (captureState == CaptureState.HIDING) {
-            captureState = CaptureState.CAPTURING
-            Log.d(TAG, "Gizleme bitti; temiz kare bekleniyor")
-            mainHandler.postDelayed(captureTimeout, CAPTURE_TIMEOUT_MS)
-        }
-    }
+
+    // Overlay gizlendikten sonra gelen temiz karenin üretim zamanı bundan büyük
+    // olmalı. Gizleme öncesi üretilmiş bir karede overlay hâlâ görünür olduğu
+    // için o kare OCR'a verilmez (aksi hâlde overlay kendi yazısını okur).
+    @Volatile
+    private var hideStartedAtNanos = 0L
 
     private val captureTimeout = Runnable {
         if (captureState == CaptureState.CAPTURING) {
-            Log.d(TAG, "Temiz kare gelmedi (statik ekran); IDLE'e dönülüyor")
+            Log.d(TAG, "Temiz kare gelmedi; overlay geri gösteriliyor")
+            hideStartedAtNanos = 0L
+            // overlayRects korunur: gösterilen kutular değişim hesabından
+            // dışlanmaya devam eder, böylece gizle/göster döngüsü oluşmaz.
             overlayManager.setVisible(true)
             captureState = CaptureState.IDLE
         }
@@ -424,7 +427,6 @@ class ScreenCaptureService : Service() {
         imageReader = null
 
         captureGeneration++
-        mainHandler.removeCallbacks(finishHiding)
         mainHandler.removeCallbacks(captureTimeout)
         captureState = CaptureState.IDLE
         isProcessing = false
@@ -479,7 +481,6 @@ class ScreenCaptureService : Service() {
         paused = false
         _isPaused.value = false
         captureGeneration++
-        mainHandler.removeCallbacks(finishHiding)
         mainHandler.removeCallbacks(captureTimeout)
         captureState = CaptureState.IDLE
         isProcessing = false
@@ -546,7 +547,6 @@ class ScreenCaptureService : Service() {
         }
 
         scope.cancel()
-        mainHandler.removeCallbacks(finishHiding)
         mainHandler.removeCallbacks(captureTimeout)
         captureState = CaptureState.IDLE
         if (::ocrManager.isInitialized) {
@@ -745,7 +745,6 @@ class ScreenCaptureService : Service() {
 
     private fun resetFrameStateForResize() {
         captureGeneration++
-        mainHandler.removeCallbacks(finishHiding)
         mainHandler.removeCallbacks(captureTimeout)
         captureState = CaptureState.IDLE
         isProcessing = false
@@ -776,16 +775,41 @@ class ScreenCaptureService : Service() {
         }
 
         when (captureState) {
-            CaptureState.HIDING, CaptureState.PROCESSING -> {
+            CaptureState.PROCESSING -> {
                 image.close()
                 return
             }
             CaptureState.CAPTURING -> {
+                // Gizlemeden önce üretilmiş karede overlay hâlâ görünür. Böyle
+                // bir kareyi OCR'a vermek overlay'in kendi yazısını okutur;
+                // bu yüzden yalnızca gizleme sonrası üretilen kare kullanılır.
+                // Zaman damgası 0 ise veya saat tabanı uyuşmuyorsa (çok eski
+                // görünüyorsa) kare yine kabul edilir; aksi hâlde bazı
+                // cihazlarda hiç kare işlenmeyebilir.
+                val frameNanos = image.timestamp
+                val frameAgeNanos = hideStartedAtNanos - frameNanos
+                if (frameNanos > 0L && hideStartedAtNanos > 0L &&
+                    frameAgeNanos > 0L && frameAgeNanos < MAX_STALE_FRAME_NANOS
+                ) {
+                    Log.d(
+                        TAG,
+                        "Gizleme öncesi kare atlandı (" +
+                            "${frameAgeNanos / 1_000_000}ms eski)"
+                    )
+                    image.close()
+                    return
+                }
+                hideStartedAtNanos = 0L
                 mainHandler.removeCallbacks(captureTimeout)
                 captureState = CaptureState.PROCESSING
                 isProcessing = true
                 lastRun = SystemClock.elapsedRealtime()
 
+                // Değişim önizlemesi Bitmap'ten değil, doğrudan Image'dan
+                // üretilir. Böylece IDLE'daki önizleme ile aynı örnekleme
+                // kullanılır; iki farklı küçültme yöntemi statik ekranda
+                // "değişti" yanılgısına ve titremeye yol açıyordu.
+                val preview = image.toGrayPreview()
                 val bitmap = image.toBitmapOrNull() ?: run {
                     // Kare alınamadı; overlay gizli kalmasın.
                     overlayManager.setVisible(true)
@@ -797,7 +821,7 @@ class ScreenCaptureService : Service() {
                 // önceden çeviri sonuna kadar gizli kalıyor, metinler uzun süre
                 // ekrandan kayboluyordu.
                 overlayManager.setVisible(true)
-                processFrame(bitmap, buildPreview(bitmap), captureGeneration)
+                processFrame(bitmap, preview ?: ByteArray(PREVIEW_WIDTH * PREVIEW_HEIGHT), captureGeneration)
             }
             CaptureState.IDLE -> {
                 val now = SystemClock.elapsedRealtime()
@@ -827,15 +851,16 @@ class ScreenCaptureService : Service() {
                     return
                 }
 
-                // Değişim var: temiz kare için overlay gizlenir. OCR/çeviri
-                // aşamasında yeni kare zaten Bitmap'e çevrilecek.
+                // Değişim var: overlay gizlenir ve hemen temiz kare beklenir.
+                // Araya yapay gecikme konmaz; gizlemenin ürettiği ilk kare
+                // kaçırılırsa statik ekranda yeni kare gelmeyip döngü oluşuyordu.
                 image.close()
                 unchangedFrameCount = 0
                 lastRun = now
-                overlayRects = emptyList()
                 overlayManager.setVisible(false)
-                captureState = CaptureState.HIDING
-                mainHandler.postDelayed(finishHiding, HIDE_DELAY_MS)
+                hideStartedAtNanos = System.nanoTime()
+                captureState = CaptureState.CAPTURING
+                mainHandler.postDelayed(captureTimeout, CAPTURE_TIMEOUT_MS)
             }
         }
     }
@@ -1131,25 +1156,6 @@ class ScreenCaptureService : Service() {
                     buffer.get(index)
                 }
             }
-        }
-        return gray
-    }
-
-    private fun buildPreview(bitmap: Bitmap): ByteArray {
-        val scaled = Bitmap.createScaledBitmap(
-            bitmap, PREVIEW_WIDTH, PREVIEW_HEIGHT, true
-        )
-        val pixels = IntArray(PREVIEW_WIDTH * PREVIEW_HEIGHT)
-        scaled.getPixels(pixels, 0, PREVIEW_WIDTH, 0, 0, PREVIEW_WIDTH, PREVIEW_HEIGHT)
-        if (scaled !== bitmap) scaled.recycle()
-
-        val gray = ByteArray(PREVIEW_WIDTH * PREVIEW_HEIGHT)
-        for (i in pixels.indices) {
-            val c = pixels[i]
-            val r = (c shr 16) and 0xFF
-            val g = (c shr 8) and 0xFF
-            val b = c and 0xFF
-            gray[i] = ((r * 299 + g * 587 + b * 114) / 1000).toByte()
         }
         return gray
     }
