@@ -29,6 +29,7 @@ import android.util.Log
 import android.view.Display
 import android.view.Surface
 import com.google.mlkit.nl.translate.TranslateLanguage
+import com.ihsantokatli.overlaytranslate.MainActivity
 import com.ihsantokatli.overlaytranslate.model.TextEntity
 import com.ihsantokatli.overlaytranslate.model.TranslationHistoryItem
 import com.ihsantokatli.overlaytranslate.ocr.OcrManager
@@ -398,9 +399,11 @@ class ScreenCaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     /**
-     * Yakalamayı duraklatır: ekrandaki tüm çeviri kutuları kaldırılır ve ekran
-     * kaydı kaynakları bırakılır. MediaProjection izni **kapatılmaz**; böylece
-     * "Devam Et" izin penceresi çıkmadan yeniden başlayabilir.
+     * Yakalamayı duraklatır: ekrandaki tüm çeviri kutuları kaldırılır ve
+     * yeni kareler işlenmez. MediaProjection ve VirtualDisplay **kapatılmaz**;
+     * Android 14+ bir token ile yalnızca bir kez `createVirtualDisplay`
+     * çağrılmasına izin verdiği için hat canlı tutulur. Böylece "Devam Et"
+     * izin penceresi çıkmadan ve yeni görüntü oturumu açmadan çalışır.
      */
     private fun pauseCapture() {
         if (paused) return
@@ -408,19 +411,21 @@ class ScreenCaptureService : Service() {
         _isPaused.value = true
         _isRunning.value = false
 
+        // Bu noktadan sonra gelen kareleri işleme alma.
+        imageReader?.setOnImageAvailableListener(null, null)
+
+        captureGeneration++
         mainHandler.removeCallbacks(finishHiding)
         mainHandler.removeCallbacks(captureTimeout)
         captureState = CaptureState.IDLE
         isProcessing = false
         lastPreview = null
         overlayRects = emptyList()
-        unchangedFrameCount = 0
 
         if (::overlayManager.isInitialized) {
             // Ekranda kalan çeviri yazıları anında kalksın.
             overlayManager.clear()
         }
-        releaseCaptureResources()
 
         floatingBubble?.setRunning(false)
         updateNotification("Duraklatıldı")
@@ -434,10 +439,12 @@ class ScreenCaptureService : Service() {
      */
     private fun resumeCapture() {
         if (!paused) return
-        if (mediaProjection == null) {
-            paused = false
-            _isPaused.value = false
-            setStatus("Devam edilemedi, uygulamayı açın", isError = true)
+
+        val reader = imageReader
+        if (reader == null || mediaProjection == null || virtualDisplay == null) {
+            // Yakalama hattı artık yok (ör. izin iptal edildi): uygulamayı aç.
+            openAppForRestart()
+            setStatus("Devam etmek için uygulamayı açın", isError = true)
             return
         }
 
@@ -458,22 +465,24 @@ class ScreenCaptureService : Service() {
         overlayRects = emptyList()
         lastRun = 0L
         lastFrameEnd = 0L
+        unchangedFrameCount = 0
 
-        startScreenCapture(stopOnFailure = false)
-        if (imageReader != null) {
-            _isRunning.value = true
-            floatingBubble?.setRunning(true)
-            updateNotification("Ekrandaki metinler çevriliyor")
-            setStatus("Hazır")
-            Log.i(TAG, "Yakalama devam etti")
-        } else {
-            paused = true
-            _isPaused.value = true
-            _isRunning.value = false
-            floatingBubble?.setRunning(false)
-            updateNotification("Duraklatıldı")
-            setStatus("Devam edilemedi, uygulamayı açın", isError = true)
+        reader.setOnImageAvailableListener({ r -> onImageAvailable(r) }, mainHandler)
+
+        _isRunning.value = true
+        floatingBubble?.setRunning(true)
+        updateNotification("Ekrandaki metinler çevriliyor")
+        setStatus("Hazır")
+        Log.i(TAG, "Yakalama devam etti")
+    }
+
+    /** Devam edilemeyen durumlarda kullanıcının izni yenileyebilmesi için uygulamayı açar. */
+    private fun openAppForRestart() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
+        runCatching { startActivity(intent) }
+            .onFailure { Log.w(TAG, "Uygulama açılamadı", it) }
     }
 
     override fun onDestroy() {
