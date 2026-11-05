@@ -30,6 +30,10 @@ class TranslationOverlayView(
     // Son iletilen entity listesi (view boyutu değiştiğinde veya stil güncellendiğinde yeniden hesaplama için)
     private var lastEntities: List<TextEntity> = emptyList()
 
+    // Son çizilen içeriğin imzası. Metin ve kutular değişmediyse StaticLayout'lar
+    // yeniden kurulmaz; statik ekranda her karede onlarca layout hesaplanmaz.
+    private var lastSignature: List<String> = emptyList()
+
     // Çizilecek hazır öğeler. StaticLayout setItems'ta bir kez hesaplanır;
     // onDraw'da yeniden kurulmaz (her karede tekrar hesap pahalıydı).
     private var drawItems: List<DrawItem> = emptyList()
@@ -77,6 +81,8 @@ class TranslationOverlayView(
         this.style = newStyle
         boxPaint.color = newStyle.getEffectiveBackgroundColor()
         textPaint.color = newStyle.textColor
+        // Yazı ölçeği değişmiş olabilir; imzayı geçersiz kılıp yeniden hesapla.
+        lastSignature = emptyList()
         if (lastEntities.isNotEmpty()) {
             setItems(lastEntities)
         } else {
@@ -117,6 +123,14 @@ class TranslationOverlayView(
             textPaint.color = newStyle.textColor
         }
         lastEntities = list
+
+        // İçerik aynıysa (statik ekran) yeniden çizim yapma. Stil değiştiyse
+        // yazı ölçeği/rengi değişebileceği için her zaman yeniden hesaplanır.
+        val signature = list.map {
+            "${it.originalText}|${it.translatedText}|${it.boundingBox}"
+        }
+        if (newStyle == null && signature == lastSignature) return
+        lastSignature = signature
 
         val screenWidth = getScreenWidth()
         val screenHeight = getScreenHeight()
