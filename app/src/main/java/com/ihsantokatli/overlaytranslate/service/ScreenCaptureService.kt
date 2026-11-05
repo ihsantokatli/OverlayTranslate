@@ -32,6 +32,7 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.ihsantokatli.overlaytranslate.model.TextEntity
 import com.ihsantokatli.overlaytranslate.model.TranslationHistoryItem
 import com.ihsantokatli.overlaytranslate.ocr.OcrManager
+import com.ihsantokatli.overlaytranslate.overlay.FloatingBubbleManager
 import com.ihsantokatli.overlaytranslate.overlay.OverlayManager
 import com.ihsantokatli.overlaytranslate.overlay.OverlayStyle
 import com.ihsantokatli.overlaytranslate.translation.TranslationManager
@@ -75,6 +76,16 @@ class ScreenCaptureService : Service() {
         const val EXTRA_OPACITY = "opacity"
         const val EXTRA_BG_COLOR = "bgColor"
 
+        // Baloncuk ve dashboard'dan gelen servis aksiyonları
+        const val ACTION_PAUSE = "com.ihsantokatli.overlaytranslate.ACTION_PAUSE"
+        const val ACTION_RESUME = "com.ihsantokatli.overlaytranslate.ACTION_RESUME"
+        const val ACTION_STOP = "com.ihsantokatli.overlaytranslate.ACTION_STOP"
+
+        // Dashboard ile ortak SharedPreferences anahtarları
+        private const val KEY_OVERLAY_FONT_SCALE = "overlayFontScale"
+        private const val KEY_OVERLAY_OPACITY = "overlayOpacity"
+        private const val KEY_OVERLAY_BG_COLOR = "overlayBgColor"
+
         // Geçmiş kayıtları: sınırlı sayıda, SharedPreferences'ta JSON olarak
         private const val MAX_HISTORY_ENTRIES = 100
         const val PREFS_NAME = "translator_prefs"
@@ -85,6 +96,11 @@ class ScreenCaptureService : Service() {
 
         private val _statusMessage = MutableStateFlow<String?>(null)
         val statusMessage: StateFlow<String?> = _statusMessage
+
+        // Servis canlı ama yakalama duraklatılmış mı? Dashboard "Devam Et"
+        // butonunu buna göre gösterir.
+        private val _isPaused = MutableStateFlow(false)
+        val isPaused: StateFlow<Boolean> = _isPaused
 
         // En yeni kayıt başta olacak şekilde tutulur; UI doğrudan dinler.
         private val _history = MutableStateFlow<List<TranslationHistoryItem>>(emptyList())
@@ -145,6 +161,13 @@ class ScreenCaptureService : Service() {
     private lateinit var translationManager: TranslationManager
 
     private lateinit var overlayManager: OverlayManager
+
+    // Ekran kenarındaki yüzen kontrol baloncuğu. Servis yaşadığı sürece açıktır;
+    // duraklatma sırasında da kalır, tam durdurmada kaldırılır.
+    private var floatingBubble: FloatingBubbleManager? = null
+
+    @Volatile
+    private var paused = false
 
     @Volatile
     private var isProcessing = false
@@ -215,6 +238,9 @@ class ScreenCaptureService : Service() {
             if (displayId != Display.DEFAULT_DISPLAY) return
             val newSize = getCurrentDisplaySize() ?: return
 
+            // Baloncuk yeni ekran sınırları içinde kalsın.
+            floatingBubble?.onScreenChanged()
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 if (newSize.rotation != captureRotation) {
                     captureRotation = newSize.rotation
@@ -252,6 +278,23 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Duraklat / devam et / durdur aksiyonları izin verisi taşımaz;
+        // bu yüzden EXTRA_RESULT_CODE kontrolünden önce ele alınır.
+        when (intent?.action) {
+            ACTION_PAUSE -> {
+                pauseCapture()
+                return START_NOT_STICKY
+            }
+            ACTION_RESUME -> {
+                resumeCapture()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
+
         val resultCode = intent?.getIntExtra(
             EXTRA_RESULT_CODE,
             Activity.RESULT_CANCELED
@@ -299,6 +342,16 @@ class ScreenCaptureService : Service() {
 
         overlayManager = OverlayManager(applicationContext, buildOverlayStyle(intent))
 
+        // Yüzen kontrol baloncuğu: Durdur/Devam Et, Ayarlar, Kapat.
+        if (floatingBubble == null) {
+            floatingBubble = FloatingBubbleManager(
+                context = applicationContext,
+                onPause = ::pauseCapture,
+                onResume = ::resumeCapture,
+                onStop = { stopSelf() }
+            ).also { it.attach() }
+        }
+
         translationManager = TranslationManager(sourceLang, targetLang)
 
         setStatus("Çeviri modeli indiriliyor...")
@@ -312,6 +365,9 @@ class ScreenCaptureService : Service() {
         }
 
         _isRunning.value = true
+        _isPaused.value = false
+        paused = false
+        floatingBubble?.setRunning(true)
 
         startScreenCapture()
 
@@ -319,6 +375,84 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /**
+     * Yakalamayı duraklatır: ekrandaki tüm çeviri kutuları kaldırılır ve ekran
+     * kaydı kaynakları bırakılır. MediaProjection izni **kapatılmaz**; böylece
+     * "Devam Et" izin penceresi çıkmadan yeniden başlayabilir.
+     */
+    private fun pauseCapture() {
+        if (paused) return
+        paused = true
+        _isPaused.value = true
+        _isRunning.value = false
+
+        mainHandler.removeCallbacks(finishHiding)
+        mainHandler.removeCallbacks(captureTimeout)
+        captureState = CaptureState.IDLE
+        isProcessing = false
+        lastPreview = null
+        overlayRects = emptyList()
+
+        if (::overlayManager.isInitialized) {
+            // Ekranda kalan çeviri yazıları anında kalksın.
+            overlayManager.clear()
+        }
+        releaseCaptureResources()
+
+        floatingBubble?.setRunning(false)
+        updateNotification("Duraklatıldı")
+        setStatus("Duraklatıldı")
+        Log.i(TAG, "Yakalama duraklatıldı")
+    }
+
+    /**
+     * Duraklatılmış yakalamayı yeniden başlatır. Ayarlar bu sırada okunur,
+     * böylece "durdur → devam et" görünüm değişikliklerini uygular.
+     */
+    private fun resumeCapture() {
+        if (!paused) return
+        if (mediaProjection == null) {
+            paused = false
+            _isPaused.value = false
+            setStatus("Devam edilemedi, uygulamayı açın", isError = true)
+            return
+        }
+
+        paused = false
+        _isPaused.value = false
+
+        if (::overlayManager.isInitialized) {
+            overlayManager.updateStyle(currentStyleFromPrefs())
+        }
+
+        // Yeni karelerin hemen algılanması için kare durumu sıfırlanır.
+        captureGeneration++
+        mainHandler.removeCallbacks(finishHiding)
+        mainHandler.removeCallbacks(captureTimeout)
+        captureState = CaptureState.IDLE
+        isProcessing = false
+        lastPreview = null
+        overlayRects = emptyList()
+        lastRun = 0L
+        lastFrameEnd = 0L
+
+        startScreenCapture(stopOnFailure = false)
+        if (imageReader != null) {
+            _isRunning.value = true
+            floatingBubble?.setRunning(true)
+            updateNotification("Ekrandaki metinler çevriliyor")
+            setStatus("Hazır")
+            Log.i(TAG, "Yakalama devam etti")
+        } else {
+            paused = true
+            _isPaused.value = true
+            _isRunning.value = false
+            floatingBubble?.setRunning(false)
+            updateNotification("Duraklatıldı")
+            setStatus("Devam edilemedi, uygulamayı açın", isError = true)
+        }
+    }
 
     override fun onDestroy() {
         releaseCaptureResources()
@@ -341,12 +475,16 @@ class ScreenCaptureService : Service() {
         if (::overlayManager.isInitialized) {
             overlayManager.hideOverlay()
         }
+        floatingBubble?.detach()
+        floatingBubble = null
         if (displayListenerRegistered) {
             displayManager.unregisterDisplayListener(displayListener)
             displayListenerRegistered = false
         }
 
+        paused = false
         _isRunning.value = false
+        _isPaused.value = false
 
         super.onDestroy()
     }
@@ -378,20 +516,30 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun createNotification(): Notification {
+    private fun createNotification(
+        text: String = "Ekrandaki metinler çevriliyor"
+    ): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentTitle("Ekran çevirisi etkin")
-            .setContentText("Ekrandaki metinler çevriliyor")
+            .setContentText(text)
             .setOngoing(true)
             .build()
     }
 
-    private fun startScreenCapture() {
+    /** Çalışan servisin bildirim metnini günceller (duraklatıldı/etkin). */
+    private fun updateNotification(text: String) {
+        runCatching {
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, createNotification(text))
+        }.onFailure { Log.w(TAG, "Bildirim güncellenemedi", it) }
+    }
+
+    private fun startScreenCapture(stopOnFailure: Boolean = true) {
         val projection = mediaProjection ?: return
         val size = pendingCaptureSize ?: getCurrentDisplaySize() ?: run {
             Log.e(TAG, "Ekran ölçüsü alınamadı; yakalama başlatılamıyor")
-            stopSelf()
+            if (stopOnFailure) stopSelf()
             return
         }
         pendingCaptureSize = null
@@ -421,7 +569,7 @@ class ScreenCaptureService : Service() {
             captureHeight = 0
             captureDensityDpi = 0
             Log.e(TAG, "VirtualDisplay oluşturulamadı")
-            stopSelf()
+            if (stopOnFailure) stopSelf()
         }
     }
 
@@ -537,6 +685,11 @@ class ScreenCaptureService : Service() {
             Log.w(TAG, "Eski ImageReader karesi yok sayıldı", exception)
             null
         } ?: return
+
+        if (paused) {
+            image.close()
+            return
+        }
 
         when (captureState) {
             CaptureState.HIDING, CaptureState.PROCESSING -> {
@@ -699,6 +852,32 @@ class ScreenCaptureService : Service() {
             backgroundAlpha = alpha,
             textColor = textColor
         )
+    }
+
+    /**
+     * Dashboard'da kaydedilmiş güncel overlay ayarlarını okur.
+     * Duraklatma sonrası "devam et" sırasında uygulanır.
+     */
+    private fun currentStyleFromPrefs(): OverlayStyle {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val styleIntent = Intent().apply {
+            putExtra(
+                EXTRA_FONT_SCALE,
+                prefs.getFloat(KEY_OVERLAY_FONT_SCALE, 1f)
+            )
+            putExtra(
+                EXTRA_OPACITY,
+                prefs.getFloat(
+                    KEY_OVERLAY_OPACITY,
+                    OverlayStyle.DEFAULT_BACKGROUND_ALPHA
+                )
+            )
+            putExtra(
+                EXTRA_BG_COLOR,
+                prefs.getString(KEY_OVERLAY_BG_COLOR, "Koyu")
+            )
+        }
+        return buildOverlayStyle(styleIntent)
     }
 
     /**

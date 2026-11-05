@@ -400,20 +400,29 @@ class OverlayManager(
     }
 
     /**
+     * Ekranda görünen çeviri kutularını kaldırır, ancak yöneticiyi kapatmaz.
+     * Duraklatma sırasında kullanılır: sonraki `showTranslations` çağrısı
+     * görünümü yeniden ekleyebilir.
+     */
+    fun clear() {
+        if (released) return
+        val view = overlayView ?: return
+        try {
+            windowManager.removeView(view)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        } finally {
+            overlayView = null
+        }
+    }
+
+    /**
      * Ekranda aktif olan overlay görünümünü kaldırır. Servis dururken çağrılır;
      * sonrasındaki tüm çizim/gösterme istekleri `released` sebebiyle yok sayılır.
      */
     fun hideOverlay() {
         released = true
-        overlayView?.let { view ->
-            try {
-                windowManager.removeView(view)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } finally {
-                overlayView = null
-            }
-        }
+        clear()
     }
 
     /**
