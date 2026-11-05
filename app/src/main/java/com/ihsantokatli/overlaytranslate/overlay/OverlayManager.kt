@@ -109,6 +109,8 @@ class TranslationOverlayView(
             "Görünüm ${w}x$h, ekran konumu=(${location[0]}, ${location[1]})"
         )
         if ((w != oldw || h != oldh) && w > 0 && h > 0) {
+            // Ekran boyutu değişti; kutu konumları yeniden hesaplanmalı.
+            lastSignature = emptyList()
             if (lastEntities.isNotEmpty()) {
                 setItems(lastEntities)
             }
