@@ -85,10 +85,16 @@ class FloatingBubbleManager(
         val (screenWidth, screenHeight) = screenSize()
         val defaultX = (screenWidth - size - dp(8)).coerceAtLeast(0)
         val defaultY = (screenHeight / 2 - size / 2).coerceAtLeast(0)
-        val x = prefs.getInt(KEY_X, defaultX)
-            .coerceIn(0, maxOf(0, screenWidth - size))
-        val y = prefs.getInt(KEY_Y, defaultY)
-            .coerceIn(0, maxOf(0, screenHeight - size))
+        val x = BubbleGeometry.clampX(
+            prefs.getInt(KEY_X, defaultX),
+            size,
+            screenWidth
+        )
+        val y = BubbleGeometry.clampY(
+            prefs.getInt(KEY_Y, defaultY),
+            size,
+            screenHeight
+        )
 
         val view = FrameLayout(appContext).apply {
             background = GradientDrawable().apply {
@@ -164,8 +170,8 @@ class FloatingBubbleManager(
     fun onScreenChanged() {
         val params = bubbleParams ?: return
         val (screenWidth, screenHeight) = screenSize()
-        params.x = params.x.coerceIn(0, maxOf(0, screenWidth - bubbleSize))
-        params.y = params.y.coerceIn(0, maxOf(0, screenHeight - bubbleSize))
+        params.x = BubbleGeometry.clampX(params.x, bubbleSize, screenWidth)
+        params.y = BubbleGeometry.clampY(params.y, bubbleSize, screenHeight)
         updateBubbleLayout()
         closeMenu()
     }
@@ -202,10 +208,16 @@ class FloatingBubbleManager(
                     }
                     if (dragging) {
                         val (screenWidth, screenHeight) = screenSize()
-                        params.x = (startX + dx).toInt()
-                            .coerceIn(0, maxOf(0, screenWidth - bubbleSize))
-                        params.y = (startY + dy).toInt()
-                            .coerceIn(0, maxOf(0, screenHeight - bubbleSize))
+                        params.x = BubbleGeometry.clampX(
+                            (startX + dx).toInt(),
+                            bubbleSize,
+                            screenWidth
+                        )
+                        params.y = BubbleGeometry.clampY(
+                            (startY + dy).toInt(),
+                            bubbleSize,
+                            screenHeight
+                        )
                         updateBubbleLayout()
                     }
                 }
@@ -230,11 +242,7 @@ class FloatingBubbleManager(
     private fun snapToEdge() {
         val params = bubbleParams ?: return
         val (screenWidth, _) = screenSize()
-        val targetX = if (params.x + bubbleSize / 2 < screenWidth / 2) {
-            0
-        } else {
-            (screenWidth - bubbleSize).coerceAtLeast(0)
-        }
+        val targetX = BubbleGeometry.snapX(params.x, bubbleSize, screenWidth)
 
         ValueAnimator.ofInt(params.x, targetX).apply {
             duration = 180L
