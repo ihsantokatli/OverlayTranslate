@@ -418,8 +418,13 @@ class OverlayManager(
             return
         }
         val view = overlayView ?: return
-        view.post {
-            view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        val newVisibility = if (visible) View.VISIBLE else View.INVISIBLE
+        // Ana thread'deysek doğrudan uygula. `post` ile geciktirildiğinde servis
+        // gizleme anını yanlış ölçüyor ve temiz kare gecikiyordu (titreme).
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            view.visibility = newVisibility
+        } else {
+            view.post { view.visibility = newVisibility }
         }
     }
 
