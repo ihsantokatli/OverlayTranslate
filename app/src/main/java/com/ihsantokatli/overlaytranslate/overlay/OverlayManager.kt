@@ -468,4 +468,11 @@ class OverlayManager(
     fun isOverlayShowing(): Boolean {
         return overlayView != null
     }
+
+    /**
+     * Overlay görünümü gerçekten görünür durumda mı? (View var ama gizli olabilir.)
+     */
+    fun isVisible(): Boolean {
+        return overlayView?.visibility == View.VISIBLE
+    }
 }
