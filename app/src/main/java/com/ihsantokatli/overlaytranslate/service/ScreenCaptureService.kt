@@ -572,11 +572,11 @@ class ScreenCaptureService : Service() {
         }.onFailure { Log.w(TAG, "Bildirim güncellenemedi", it) }
     }
 
-    private fun startScreenCapture(stopOnFailure: Boolean = true) {
+    private fun startScreenCapture() {
         val projection = mediaProjection ?: return
         val size = pendingCaptureSize ?: getCurrentDisplaySize() ?: run {
             Log.e(TAG, "Ekran ölçüsü alınamadı; yakalama başlatılamıyor")
-            if (stopOnFailure) stopSelf()
+            stopSelf()
             return
         }
         pendingCaptureSize = null
@@ -606,7 +606,7 @@ class ScreenCaptureService : Service() {
             captureHeight = 0
             captureDensityDpi = 0
             Log.e(TAG, "VirtualDisplay oluşturulamadı")
-            if (stopOnFailure) stopSelf()
+            stopSelf()
         }
     }
 
