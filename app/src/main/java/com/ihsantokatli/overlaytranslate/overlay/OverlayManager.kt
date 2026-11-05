@@ -8,6 +8,7 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Looper
 import android.provider.Settings
 import android.text.Layout
 import android.text.StaticLayout
@@ -118,8 +119,7 @@ class TranslationOverlayView(
     }
 
     /** Çizilecek listeyi günceller, StaticLayout'ları bir kez hesaplar ve yeniden çizer. */
-    fun setItems(list: List<TextEntity>, newStyle: OverlayStyle? = null) {
-        if (newStyle != null) {
+    fun setItems(list: List<TextEntity>, newStyle: OverlayStyle? = null) {        if (newStyle != null) {
             this.style = newStyle
             boxPaint.color = newStyle.getEffectiveBackgroundColor()
             textPaint.color = newStyle.textColor
@@ -267,6 +267,9 @@ class TranslationOverlayView(
         invalidate()
     }
 
+    /** Ekranda çizilen kutuların gerçek sınırları (değişim algılamada hariç tutulur). */
+    fun drawnBounds(): List<Rect> = drawItems.map { Rect(it.box) }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
@@ -355,8 +358,13 @@ class OverlayManager(
 
         val existing = overlayView
         if (existing != null) {
-            // UI thread'inde emin olmak için post ile güncelle
-            existing.post { existing.setItems(list, this.style) }
+            // Ana thread'deysek doğrudan güncelle; böylece çizilen kutular
+            // (drawnBounds) servis tarafından hemen okunabilir.
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                existing.setItems(list, this.style)
+            } else {
+                existing.post { existing.setItems(list, this.style) }
+            }
             return
         }
 
@@ -439,6 +447,14 @@ class OverlayManager(
     fun hideOverlay() {
         released = true
         clear()
+    }
+
+    /**
+     * Ekranda gerçekten çizilen kutuların sınırları. Servis, değişim algılarken
+     * overlay'in kendi çizimini hariç tutmak için kullanır.
+     */
+    fun drawnBounds(): List<Rect> {
+        return overlayView?.drawnBounds() ?: emptyList()
     }
 
     /**
