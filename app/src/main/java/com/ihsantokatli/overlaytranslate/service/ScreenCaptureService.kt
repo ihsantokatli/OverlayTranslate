@@ -65,10 +65,11 @@ class ScreenCaptureService : Service() {
         private const val TAG = "ScreenCaptureService"
         private const val CHANNEL_ID = "screen_capture_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val FRAME_INTERVAL_MS = 700L
+        // Kaydırma başladığında eski çeviriler ekranda kalmasın diye sık örnekle.
+        private const val FRAME_INTERVAL_MS = 120L
         // Ekran bir süre değişmediyse daha seyrek kare alınır (pil/CPU tasarrufu).
-        private const val FRAME_INTERVAL_SLOW_MS = 1200L
-        private const val UNCHANGED_FRAMES_BEFORE_SLOW = 3
+        private const val FRAME_INTERVAL_SLOW_MS = 400L
+        private const val UNCHANGED_FRAMES_BEFORE_SLOW = 4
         // Aynı metni her karede yeniden çevirmemek için sonuç önbelleği.
         private const val MAX_TRANSLATION_CACHE = 500
         // Aynı anda en fazla kaç çeviri isteği (ML Kit istemcisi tek nesne).
@@ -78,7 +79,15 @@ class ScreenCaptureService : Service() {
         private const val PREVIEW_WIDTH = 64
         private const val PREVIEW_HEIGHT = 36
         private const val CHANGE_THRESHOLD = 10.0f
-        private const val CAPTURE_TIMEOUT_MS = 300L
+        // Ekranın "durdu" sayılması için ardışık kareler arası ortalama fark eşiği.
+        private const val SETTLE_THRESHOLD = 2.5f
+        // Overlay kutuları içindeki fark bunun altındaysa kare hâlâ overlay'i
+        // gösteriyor demektir (gizleme ekrana yansımamış).
+        private const val OVERLAY_VISIBLE_MAX_DIFF = 1.0f
+        // Ekran hiç durmuyorsa (video) bu süre sonunda en yeni kare işlenir.
+        private const val SETTLE_MAX_WAIT_MS = 600L
+        // Sonucun eskidiğini anlamak için metin kutularına eklenen pay (piksel).
+        private const val STALE_MARGIN_PX = 24
         // Gizleme anından en fazla bu kadar önce üretilmiş kare "eski" sayılır.
         private const val MAX_STALE_FRAME_NANOS = 500_000_000L
         // Değişim algılarken overlay'in gölge/kenar payı için genişletme (piksel).
@@ -190,7 +199,7 @@ class ScreenCaptureService : Service() {
     @Volatile
     private var isProcessing = false
 
-    private enum class CaptureState { IDLE, CAPTURING, PROCESSING }
+    private enum class CaptureState { IDLE, SETTLING, PROCESSING }
 
     private data class CaptureSize(
         val width: Int,
@@ -208,20 +217,55 @@ class ScreenCaptureService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Overlay gizlendikten sonra gelen temiz karenin üretim zamanı bundan büyük
-    // olmalı. Gizleme öncesi üretilmiş bir karede overlay hâlâ görünür olduğu
-    // için o kare OCR'a verilmez (aksi hâlde overlay kendi yazısını okur).
+    // Overlay gizlendikten sonra gelen karenin üretim zamanı bundan büyük
+    // olmalı. Gizleme öncesi üretilmiş karede overlay hâlâ görünür olduğu
+    // için o kare OCR'a verilmez (aksi hâlde overlay kendi çevirisini okur).
     @Volatile
     private var hideStartedAtNanos = 0L
 
-    private val captureTimeout = Runnable {
-        if (captureState == CaptureState.CAPTURING) {
-            Log.d(TAG, "Temiz kare gelmedi; overlay geri gösteriliyor")
-            hideStartedAtNanos = 0L
-            // overlayRects korunur: gösterilen kutular değişim hesabından
-            // dışlanmaya devam eder, böylece gizle/göster döngüsü oluşmaz.
-            overlayManager.setVisible(true)
-            captureState = CaptureState.IDLE
+    // Kaydırma sırasında ekran sabit değildir; böyle bir kareyi OCR'a vermek
+    // yarım/bulanık metin ve anlamsız çeviri üretir. Değişimden sonra iki
+    // ardışık kare birbirine yakın olana kadar beklenir.
+    private var settlePreview: ByteArray? = null
+    private var settleStart = 0L
+
+    // Overlay gizlenirken alınan kare (overlay hâlâ görünür olabilir) ve
+    // gizlemenin gerçekten ekrana yansıdığını doğrulayan bayrak. Zaman damgası
+    // güvenilmez cihazlarda da overlay'in kendi yazısının OCR edilmesini önler.
+    private var preHidePreview: ByteArray? = null
+    private var cleanFrameConfirmed = false
+
+    // Henüz işlenmemiş en yeni kare. PROCESSING sırasında da güncel tutulur;
+    // çeviri bitince ekran değişmişse eski sonuç çizilmez, bu kare işlenir.
+    private var pendingImage: Image? = null
+    private var pendingPreview: ByteArray? = null
+
+    // OCR'a verilen karenin önizlemesi. Sonucun hâlâ geçerli olup olmadığını
+    // anlamak için en yeni kare önizlemesiyle karşılaştırılır.
+    private var processingPreview: ByteArray? = null
+
+    private val settleTimeout = Runnable {
+        if (captureState == CaptureState.SETTLING) {
+            val image = pendingImage
+            val preview = pendingPreview
+            if (image != null && preview != null) {
+                Log.d(TAG, "Ekran sürekli değişiyor; en yeni kare işleniyor")
+                pendingImage = null
+                pendingPreview = null
+                settlePreview = null
+                hideStartedAtNanos = 0L
+                startProcessing(image, preview, captureGeneration)
+            } else {
+                Log.d(TAG, "Kararlı kare gelmedi; IDLE'a dönülüyor")
+                // Temiz kare hiç gelmedi; eski çevirileri geri göster ki ekran
+                // boş kalmasın. overlayRects korunur, gizle/göster döngüsü olmaz.
+                if (::overlayManager.isInitialized) {
+                    overlayManager.setVisible(true)
+                }
+                preHidePreview = null
+                cleanFrameConfirmed = false
+                captureState = CaptureState.IDLE
+            }
         }
     }
 
@@ -427,7 +471,12 @@ class ScreenCaptureService : Service() {
         imageReader = null
 
         captureGeneration++
-        mainHandler.removeCallbacks(captureTimeout)
+        mainHandler.removeCallbacks(settleTimeout)
+        closePendingImage()
+        settlePreview = null
+        processingPreview = null
+        preHidePreview = null
+        cleanFrameConfirmed = false
         captureState = CaptureState.IDLE
         isProcessing = false
         lastPreview = null
@@ -481,7 +530,12 @@ class ScreenCaptureService : Service() {
         paused = false
         _isPaused.value = false
         captureGeneration++
-        mainHandler.removeCallbacks(captureTimeout)
+        mainHandler.removeCallbacks(settleTimeout)
+        closePendingImage()
+        settlePreview = null
+        processingPreview = null
+        preHidePreview = null
+        cleanFrameConfirmed = false
         captureState = CaptureState.IDLE
         isProcessing = false
         lastPreview = null
@@ -547,7 +601,8 @@ class ScreenCaptureService : Service() {
         }
 
         scope.cancel()
-        mainHandler.removeCallbacks(captureTimeout)
+        mainHandler.removeCallbacks(settleTimeout)
+        closePendingImage()
         captureState = CaptureState.IDLE
         if (::ocrManager.isInitialized) {
             ocrManager.close()
@@ -745,7 +800,12 @@ class ScreenCaptureService : Service() {
 
     private fun resetFrameStateForResize() {
         captureGeneration++
-        mainHandler.removeCallbacks(captureTimeout)
+        mainHandler.removeCallbacks(settleTimeout)
+        closePendingImage()
+        settlePreview = null
+        processingPreview = null
+        preHidePreview = null
+        cleanFrameConfirmed = false
         captureState = CaptureState.IDLE
         isProcessing = false
         lastPreview = null
@@ -776,52 +836,77 @@ class ScreenCaptureService : Service() {
 
         when (captureState) {
             CaptureState.PROCESSING -> {
-                image.close()
+                // Sonuç beklenirken ekran değişebilir (kaydırma). En yeni kareyi
+                // tut; çeviri bitince sonucun hâlâ geçerli olup olmadığını
+                // bununla kontrol edeceğiz.
+                pendingImage?.close()
+                pendingImage = image
+                pendingPreview = image.toGrayPreview()
                 return
             }
-            CaptureState.CAPTURING -> {
-                // Gizlemeden önce üretilmiş karede overlay hâlâ görünür. Böyle
-                // bir kareyi OCR'a vermek overlay'in kendi yazısını okutur;
-                // bu yüzden yalnızca gizleme sonrası üretilen kare kullanılır.
-                // Zaman damgası 0 ise veya saat tabanı uyuşmuyorsa (çok eski
-                // görünüyorsa) kare yine kabul edilir; aksi hâlde bazı
-                // cihazlarda hiç kare işlenmeyebilir.
+            CaptureState.SETTLING -> {
+                // Gizlemeden önce üretilmiş karede overlay hâlâ görünür; kullanma.
                 val frameNanos = image.timestamp
                 val frameAgeNanos = hideStartedAtNanos - frameNanos
                 if (frameNanos > 0L && hideStartedAtNanos > 0L &&
                     frameAgeNanos > 0L && frameAgeNanos < MAX_STALE_FRAME_NANOS
                 ) {
-                    Log.d(
-                        TAG,
-                        "Gizleme öncesi kare atlandı (" +
-                            "${frameAgeNanos / 1_000_000}ms eski)"
-                    )
                     image.close()
                     return
                 }
-                hideStartedAtNanos = 0L
-                mainHandler.removeCallbacks(captureTimeout)
-                captureState = CaptureState.PROCESSING
-                isProcessing = true
-                lastRun = SystemClock.elapsedRealtime()
 
-                // Değişim önizlemesi Bitmap'ten değil, doğrudan Image'dan
-                // üretilir. Böylece IDLE'daki önizleme ile aynı örnekleme
-                // kullanılır; iki farklı küçültme yöntemi statik ekranda
-                // "değişti" yanılgısına ve titremeye yol açıyordu.
                 val preview = image.toGrayPreview()
-                val bitmap = image.toBitmapOrNull() ?: run {
-                    // Kare alınamadı; overlay gizli kalmasın.
-                    overlayManager.setVisible(true)
-                    captureState = CaptureState.IDLE
-                    isProcessing = false
+                if (preview == null) {
+                    image.close()
                     return
                 }
-                // Temiz kare alındı. Overlay'i OCR/çeviri bitmeden geri göster:
-                // önceden çeviri sonuna kadar gizli kalıyor, metinler uzun süre
-                // ekrandan kayboluyordu.
-                overlayManager.setVisible(true)
-                processFrame(bitmap, preview ?: ByteArray(PREVIEW_WIDTH * PREVIEW_HEIGHT), captureGeneration)
+
+                // Overlay gizlemesi bu kareye yansıdı mı? Yansımadıysa kare
+                // overlay'in kendi çevirisini içeriyor olabilir; sonrakini bekle.
+                // Bu kontrol zaman damgasına güvenmeyen cihazlar için de çalışır.
+                if (!cleanFrameConfirmed) {
+                    val pre = preHidePreview
+                    val overlayDiff = if (pre != null) {
+                        overlayAreaDiff(pre, preview)
+                    } else {
+                        null
+                    }
+                    val stillShowsOverlay = overlayDiff != null &&
+                        overlayDiff < OVERLAY_VISIBLE_MAX_DIFF
+                    if (stillShowsOverlay) {
+                        image.close()
+                        return
+                    }
+                    cleanFrameConfirmed = true
+                    preHidePreview = null
+                }
+
+                // Kaydırma sürüyorsa ardışık kareler birbirinden çok farklıdır.
+                // İki kare birbirine yakınlaşınca ekran durmuş demektir.
+                // Overlay kutuları hariç tutulur: overlay'in gizlenmesi tek
+                // başına "hareket" sayılıp gereksiz beklemeye yol açmasın.
+                val base = settlePreview
+                val stable = base != null &&
+                    averageDiffIgnoringOverlay(base, preview) < SETTLE_THRESHOLD
+                val timedOut =
+                    SystemClock.elapsedRealtime() - settleStart >= SETTLE_MAX_WAIT_MS
+
+                if (!stable && !timedOut) {
+                    settlePreview = preview
+                    pendingImage?.close()
+                    pendingImage = image
+                    pendingPreview = preview
+                    return
+                }
+
+                // Kararlı kare: doğrudan işle.
+                closePendingImage()
+                settlePreview = null
+                preHidePreview = null
+                cleanFrameConfirmed = false
+                hideStartedAtNanos = 0L
+                mainHandler.removeCallbacks(settleTimeout)
+                startProcessing(image, preview, captureGeneration)
             }
             CaptureState.IDLE -> {
                 val now = SystemClock.elapsedRealtime()
@@ -836,9 +921,8 @@ class ScreenCaptureService : Service() {
                     return
                 }
 
-                // Değişim kontrolü doğrudan Image'ın Y (parlaklık) düzleminden
-                // yapılır. Önceden her karede Bitmap üretilip ölçekleniyordu;
-                // artık statik ekranda hiç Bitmap ayrılmıyor.
+                // Değişim kontrolü doğrudan Image'ın parlaklık düzleminden
+                // yapılır; statik ekranda hiç Bitmap ayrılmıyor.
                 val preview = image.toGrayPreview()
                 if (preview == null) {
                     image.close()
@@ -851,18 +935,59 @@ class ScreenCaptureService : Service() {
                     return
                 }
 
-                // Değişim var: overlay gizlenir ve hemen temiz kare beklenir.
-                // Araya yapay gecikme konmaz; gizlemenin ürettiği ilk kare
-                // kaçırılırsa statik ekranda yeni kare gelmeyip döngü oluşuyordu.
-                image.close()
+                // Değişim var: overlay gizlenir ve ekranın oturması beklenir.
+                // Kaydırma sırasında OCR yapılırsa yarım/bulanık metin okunur
+                // ve anlamsız çeviriler ekrana yazılır.
                 unchangedFrameCount = 0
                 lastRun = now
+                val overlayWasVisible = overlayManager.isVisible()
                 overlayManager.setVisible(false)
                 hideStartedAtNanos = System.nanoTime()
-                captureState = CaptureState.CAPTURING
-                mainHandler.postDelayed(captureTimeout, CAPTURE_TIMEOUT_MS)
+                settlePreview = preview
+                settleStart = now
+                closePendingImage()
+                if (overlayWasVisible) {
+                    // Gizlemenin ekrana yansıdığı ilk kareyi doğrula.
+                    image.close()
+                    cleanFrameConfirmed = false
+                    preHidePreview = preview
+                } else {
+                    // Gizlenecek çizim yoktu; bu kare zaten temiz. Yeni kare
+                    // gelmezse timeout'ta bu kare işlenir (ör. "Devam Et"
+                    // sonrası tek kare üretilen durumlar).
+                    pendingImage = image
+                    pendingPreview = preview
+                    cleanFrameConfirmed = true
+                    preHidePreview = null
+                    overlayRects = emptyList()
+                }
+                captureState = CaptureState.SETTLING
+                mainHandler.postDelayed(settleTimeout, SETTLE_MAX_WAIT_MS)
             }
         }
+    }
+
+    /**
+     * Verilen temiz kareyi OCR/çeviri hattına verir. Kare işlenirken en yeni
+     * kare [pendingImage] içinde tutulur; ekran değişirse eski sonuç çizilmez.
+     */
+    private fun startProcessing(image: Image, preview: ByteArray, generation: Long) {
+        mainHandler.removeCallbacks(settleTimeout)
+        captureState = CaptureState.PROCESSING
+        isProcessing = true
+        processingPreview = preview
+        lastRun = SystemClock.elapsedRealtime()
+
+        val bitmap = image.toBitmapOrNull() ?: run {
+            Log.w(TAG, "Temiz kare Bitmap'e çevrilemedi")
+            processingPreview = null
+            // Eski çeviriler yeni içerikle hizasız; gizli bırak ve yeniden dene.
+            captureState = CaptureState.IDLE
+            isProcessing = false
+            lastRun = 0L
+            return
+        }
+        processFrame(bitmap, preview, generation)
     }
 
     private fun processFrame(bitmap: Bitmap, preview: ByteArray, generation: Long) {
@@ -875,7 +1000,50 @@ class ScreenCaptureService : Service() {
         )
 
         fun finishFrame(redraw: List<TextEntity>?) {
-            if (generation != captureGeneration) return
+            if (generation != captureGeneration) {
+                closePendingImage()
+                return
+            }
+
+            // Çeviri sürerken ekran kaydıysa (veya içerik değiştiyse) kutular
+            // yeni içerikle hizasız olur; böyle bir sonucu çizmek "karışmış"
+            // yazılar üretir. En yeni kareyi yeniden işlemeyi tercih et.
+            // Yalnızca metin kutuları karşılaştırılır: sayfanın başka yerindeki
+            // animasyon/video yüzünden geçerli sonuç atılmasın.
+            val latest = pendingPreview
+            val processed = processingPreview
+            val textBoxes = redraw?.mapNotNull { it.boundingBox }.orEmpty()
+            val textAreaDiff = if (textBoxes.isNotEmpty() &&
+                latest != null && processed != null
+            ) {
+                averageDiffInRects(processed, latest, textBoxes)
+            } else {
+                null
+            }
+            val stale = textAreaDiff != null && textAreaDiff >= SETTLE_THRESHOLD
+
+            if (stale) {
+                Log.d(TAG, "Kare işlenirken ekran değişti; eski sonuç çizilmedi")
+                val heldImage = pendingImage
+                val heldPreview = latest
+                pendingImage = null
+                pendingPreview = null
+                processingPreview = null
+                captureState = CaptureState.IDLE
+                isProcessing = false
+                if (heldImage != null && heldPreview != null) {
+                    // Elde en yeni kare var; sonuç gecikmesini beklemeden işle.
+                    startProcessing(heldImage, heldPreview, generation)
+                } else {
+                    heldImage?.close()
+                    lastPreview = null
+                    lastRun = 0L
+                }
+                return
+            }
+
+            closePendingImage()
+            processingPreview = null
             if (redraw != null) {
                 overlayManager.showTranslations(redraw)
                 // Değişim algılama overlay'in kendi çizimini "değişiklik" sanmasın.
@@ -887,8 +1055,12 @@ class ScreenCaptureService : Service() {
                     }
                 }
                 appendHistory(redraw)
+                overlayManager.setVisible(true)
+            } else {
+                // OCR başarısız: eski çeviriler yeni içerikle hizasız olabilir.
+                // Yanlış yazı göstermek yerine gizli bırak.
+                overlayRects = emptyList()
             }
-            overlayManager.setVisible(true)
             lastPreview = preview
             unchangedFrameCount = 0
             captureState = CaptureState.IDLE
@@ -1160,12 +1332,68 @@ class ScreenCaptureService : Service() {
         return gray
     }
 
-    private fun hasChanged(preview: ByteArray): Boolean {
-        val previous = lastPreview ?: return true
+    /**
+     * Yalnızca verilen metin kutuları içindeki ortalama fark (0-255).
+     * Kutular yakalama pikselinden önizleme ölçeğine indirilir ve
+     * [STALE_MARGIN_PX] kadar genişletilir. Maskelenen hücre yoksa null döner.
+     */
+    private fun averageDiffInRects(
+        a: ByteArray,
+        b: ByteArray,
+        rects: List<Rect>
+    ): Float? {
+        if (a.size != b.size || a.isEmpty() || rects.isEmpty()) return null
+        val captureWidth = imageReader?.width ?: 1
+        val captureHeight = imageReader?.height ?: 1
+        if (captureWidth <= 0 || captureHeight <= 0) return null
+
+        val scaleX = PREVIEW_WIDTH.toFloat() / captureWidth
+        val scaleY = PREVIEW_HEIGHT.toFloat() / captureHeight
+        val mask = BooleanArray(PREVIEW_WIDTH * PREVIEW_HEIGHT)
+        var masked = 0
+        rects.forEach { rect ->
+            val left = ((rect.left - STALE_MARGIN_PX) * scaleX)
+                .toInt().coerceIn(0, PREVIEW_WIDTH - 1)
+            val top = ((rect.top - STALE_MARGIN_PX) * scaleY)
+                .toInt().coerceIn(0, PREVIEW_HEIGHT - 1)
+            val right = ((rect.right + STALE_MARGIN_PX) * scaleX)
+                .toInt().coerceIn(0, PREVIEW_WIDTH - 1)
+            val bottom = ((rect.bottom + STALE_MARGIN_PX) * scaleY)
+                .toInt().coerceIn(0, PREVIEW_HEIGHT - 1)
+            for (y in top..bottom) {
+                for (x in left..right) {
+                    val index = y * PREVIEW_WIDTH + x
+                    if (!mask[index]) {
+                        mask[index] = true
+                        masked++
+                    }
+                }
+            }
+        }
+        if (masked == 0) return null
+
+        var total = 0L
+        for (i in a.indices) {
+            if (!mask[i]) continue
+            total += abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
+        }
+        return total.toFloat() / masked
+    }
+
+    /** Bekletilen en yeni kareyi kapatır. */
+    private fun closePendingImage() {
+        pendingImage?.close()
+        pendingImage = null
+        pendingPreview = null
+    }
+
+    /** Overlay'in çizdiği kutuların önizleme üzerindeki maskesi. */
+    private fun overlayMask(): BooleanArray {
+        val excluded = BooleanArray(PREVIEW_WIDTH * PREVIEW_HEIGHT)
+        if (overlayRects.isEmpty()) return excluded
 
         val scaleX = PREVIEW_WIDTH.toFloat() / (imageReader?.width ?: 1)
         val scaleY = PREVIEW_HEIGHT.toFloat() / (imageReader?.height ?: 1)
-        val excluded = BooleanArray(PREVIEW_WIDTH * PREVIEW_HEIGHT)
         overlayRects.forEach { rect ->
             val left = (rect.left * scaleX).toInt().coerceIn(0, PREVIEW_WIDTH - 1)
             val top = (rect.top * scaleY).toInt().coerceIn(0, PREVIEW_HEIGHT - 1)
@@ -1177,7 +1405,49 @@ class ScreenCaptureService : Service() {
                 }
             }
         }
+        return excluded
+    }
 
+    /**
+     * Overlay kutularını hariç tutarak iki önizleme arasındaki ortalama fark.
+     * Gizleme/gösterme sırasında overlay'in kendi değişimi "hareket" sayılmasın.
+     */
+    private fun averageDiffIgnoringOverlay(a: ByteArray, b: ByteArray): Float {
+        if (a.size != b.size || a.isEmpty()) return 255f
+        val excluded = overlayMask()
+        var total = 0L
+        var compared = 0
+        for (i in a.indices) {
+            if (i < excluded.size && excluded[i]) continue
+            total += abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
+            compared++
+        }
+        if (compared == 0) return 0f
+        return total.toFloat() / compared
+    }
+
+    /**
+     * Yalnızca overlay kutuları içindeki ortalama fark. Maske boşsa null döner.
+     * Gizlemenin ekrana yansıyıp yansımadığını anlamak için kullanılır.
+     */
+    private fun overlayAreaDiff(a: ByteArray, b: ByteArray): Float? {
+        if (a.size != b.size || a.isEmpty()) return null
+        val mask = overlayMask()
+        var total = 0L
+        var compared = 0
+        for (i in a.indices) {
+            if (!mask[i]) continue
+            total += abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
+            compared++
+        }
+        if (compared == 0) return null
+        return total.toFloat() / compared
+    }
+
+    private fun hasChanged(preview: ByteArray): Boolean {
+        val previous = lastPreview ?: return true
+
+        val excluded = overlayMask()
         var totalDiff = 0L
         var compared = 0
         for (i in preview.indices) {
@@ -1215,6 +1485,12 @@ class ScreenCaptureService : Service() {
 
     private fun releaseCaptureResources() {
         captureGeneration++
+        closePendingImage()
+        mainHandler.removeCallbacks(settleTimeout)
+        settlePreview = null
+        processingPreview = null
+        preHidePreview = null
+        cleanFrameConfirmed = false
         virtualDisplay?.release()
         virtualDisplay = null
 
