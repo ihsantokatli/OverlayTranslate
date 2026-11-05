@@ -77,9 +77,11 @@ class ScreenCaptureService : Service() {
 
         private const val PREVIEW_WIDTH = 64
         private const val PREVIEW_HEIGHT = 36
-        private const val CHANGE_THRESHOLD = 8.0f
+        private const val CHANGE_THRESHOLD = 10.0f
         private const val HIDE_DELAY_MS = 120L
         private const val CAPTURE_TIMEOUT_MS = 600L
+        // Değişim algılarken overlay'in gölge/kenar payı için genişletme (piksel).
+        private const val OVERLAY_MARGIN_PX = 24
 
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_PERMISSION_DATA = "permissionData"
@@ -411,8 +413,15 @@ class ScreenCaptureService : Service() {
         _isPaused.value = true
         _isRunning.value = false
 
-        // Bu noktadan sonra gelen kareleri işleme alma.
+        // Üretimi tamamen durdur: yüzeyi ayır ve okuyucuyu kapat. VirtualDisplay
+        // ve MediaProjection canlı kalır (Android 14+ tek token kuralı).
+        virtualDisplay?.let { display ->
+            runCatching { display.setSurface(null) }
+                .onFailure { Log.w(TAG, "Yakalama yüzeyi ayrılamadı", it) }
+        }
         imageReader?.setOnImageAvailableListener(null, null)
+        imageReader?.close()
+        imageReader = null
 
         captureGeneration++
         mainHandler.removeCallbacks(finishHiding)
@@ -436,26 +445,39 @@ class ScreenCaptureService : Service() {
     /**
      * Duraklatılmış yakalamayı yeniden başlatır. Ayarlar bu sırada okunur,
      * böylece "durdur → devam et" görünüm değişikliklerini uygular.
+     *
+     * VirtualDisplay/MediaProjection yeniden oluşturulmaz (Android 14+ bir token
+     * ile tek `createVirtualDisplay` çağrısına izin verir); yalnızca yeni bir
+     * ImageReader bağlanır ve yüzey ona verilir.
      */
     private fun resumeCapture() {
         if (!paused) return
 
-        val reader = imageReader
-        if (reader == null || mediaProjection == null || virtualDisplay == null) {
-            // Yakalama hattı artık yok (ör. izin iptal edildi): uygulamayı aç.
+        val display = virtualDisplay
+        val size = pendingCaptureSize ?: getCurrentDisplaySize()
+        if (display == null || mediaProjection == null || size == null) {
             openAppForRestart()
             setStatus("Devam etmek için uygulamayı açın", isError = true)
             return
         }
 
+        val reader = try {
+            createImageReader(size.width, size.height)
+        } catch (exception: Exception) {
+            Log.e(TAG, "Devam için okuyucu oluşturulamadı", exception)
+            openAppForRestart()
+            setStatus("Devam etmek için uygulamayı açın", isError = true)
+            return
+        }
+        Log.i(
+            TAG,
+            "Devam hazırlanıyor: ${size.width}x${size.height}, " +
+                "display=${display != null}, projection=${mediaProjection != null}"
+        )
+
+        // İlk kare "değişti" sayılıp hemen işlensin diye kare durumu sıfırlanır.
         paused = false
         _isPaused.value = false
-
-        if (::overlayManager.isInitialized) {
-            overlayManager.updateStyle(currentStyleFromPrefs())
-        }
-
-        // Yeni karelerin hemen algılanması için kare durumu sıfırlanır.
         captureGeneration++
         mainHandler.removeCallbacks(finishHiding)
         mainHandler.removeCallbacks(captureTimeout)
@@ -467,13 +489,37 @@ class ScreenCaptureService : Service() {
         lastFrameEnd = 0L
         unchangedFrameCount = 0
 
-        reader.setOnImageAvailableListener({ r -> onImageAvailable(r) }, mainHandler)
+        imageReader = reader
+        try {
+            display.resize(size.width, size.height, size.densityDpi)
+            display.setSurface(reader.surface)
+        } catch (exception: Exception) {
+            Log.e(TAG, "Yakalama yüzeyi yeniden bağlanamadı", exception)
+            paused = true
+            _isPaused.value = true
+            imageReader = null
+            reader.setOnImageAvailableListener(null, null)
+            reader.close()
+            openAppForRestart()
+            setStatus("Devam etmek için uygulamayı açın", isError = true)
+            return
+        }
+
+        captureWidth = size.width
+        captureHeight = size.height
+        captureDensityDpi = size.densityDpi
+        captureRotation = size.rotation
+        pendingCaptureSize = null
+
+        if (::overlayManager.isInitialized) {
+            overlayManager.updateStyle(currentStyleFromPrefs())
+        }
 
         _isRunning.value = true
         floatingBubble?.setRunning(true)
         updateNotification("Ekrandaki metinler çevriliyor")
         setStatus("Hazır")
-        Log.i(TAG, "Yakalama devam etti")
+        Log.i(TAG, "Yakalama devam etti: ${size.width}x${size.height}")
     }
 
     /** Devam edilemeyen durumlarda kullanıcının izni yenileyebilmesi için uygulamayı açar. */
@@ -807,7 +853,14 @@ class ScreenCaptureService : Service() {
             if (generation != captureGeneration) return
             if (redraw != null) {
                 overlayManager.showTranslations(redraw)
-                overlayRects = redraw.mapNotNull { it.boundingBox }
+                // Değişim algılama overlay'in kendi çizimini "değişiklik" sanmasın.
+                // Gerçekten çizilen kutular OCR kutusundan büyük olabilir; bu yüzden
+                // kutu sınırları bir miktar genişletilir.
+                overlayRects = overlayManager.drawnBounds().map { rect ->
+                    Rect(rect).apply {
+                        inset(-OVERLAY_MARGIN_PX, -OVERLAY_MARGIN_PX)
+                    }
+                }
                 appendHistory(redraw)
             }
             overlayManager.setVisible(true)
