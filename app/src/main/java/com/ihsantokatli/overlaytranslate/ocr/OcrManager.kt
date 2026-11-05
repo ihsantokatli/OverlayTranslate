@@ -96,7 +96,11 @@ class OcrManager : AutoCloseable {
         val text = block.text.trim()
         val box = block.boundingBox?.let { Rect(it) }
 
-        if (text.isEmpty() || box == null || box.width() <= 0 || box.height() <= 0) {
+        // Yalnızca noktalama/boşluk içeren bloklar çeviriye ve overlay'e girmesin.
+        val meaningful = text.any { it.isLetterOrDigit() }
+        if (text.isEmpty() || !meaningful || box == null ||
+            box.width() <= 0 || box.height() <= 0
+        ) {
             null
         } else {
             TextEntity(

@@ -38,11 +38,19 @@ import com.ihsantokatli.overlaytranslate.overlay.OverlayStyle
 import com.ihsantokatli.overlaytranslate.translation.TranslationManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -56,9 +64,15 @@ class ScreenCaptureService : Service() {
         private const val TAG = "ScreenCaptureService"
         private const val CHANNEL_ID = "screen_capture_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val FRAME_INTERVAL_MS = 1000L
+        private const val FRAME_INTERVAL_MS = 700L
+        // Ekran bir süre değişmediyse daha seyrek kare alınır (pil/CPU tasarrufu).
+        private const val FRAME_INTERVAL_SLOW_MS = 1200L
+        private const val UNCHANGED_FRAMES_BEFORE_SLOW = 3
         // Aynı metni her karede yeniden çevirmemek için sonuç önbelleği.
         private const val MAX_TRANSLATION_CACHE = 500
+        // Aynı anda en fazla kaç çeviri isteği (ML Kit istemcisi tek nesne).
+        private const val TRANSLATION_CONCURRENCY = 3
+        private const val HISTORY_PERSIST_DEBOUNCE_MS = 1000L
 
         private const val PREVIEW_WIDTH = 64
         private const val PREVIEW_HEIGHT = 36
@@ -209,9 +223,16 @@ class ScreenCaptureService : Service() {
 
     private var lastFrameEnd = 0L
 
-    // Kaynak metin -> çeviri. Ekrandaki tüm bloklar her karede çizildiği için
-    // aynı metin tekrar çevrilmez; çeviri buradan anında gelir.
-    private val translationCache = LinkedHashMap<String, String>()
+    // Üst üste kaç karede değişiklik görülmedi? Kare aralığını uyarlamak için.
+    private var unchangedFrameCount = 0
+
+    // Kaynak metin -> çeviri. Erişim sırasına göre tutulur; dolduğunda en eski
+    // erişilen kayıt atılır (tümünü temizlemek ani yavaşlamaya yol açıyordu).
+    private val translationCache =
+        LinkedHashMap<String, String>(MAX_TRANSLATION_CACHE, 0.75f, true)
+
+    // Geçmiş yazımını geciktirmek için kullanılan iş.
+    private var historyPersistJob: Job? = null
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -393,6 +414,7 @@ class ScreenCaptureService : Service() {
         isProcessing = false
         lastPreview = null
         overlayRects = emptyList()
+        unchangedFrameCount = 0
 
         if (::overlayManager.isInitialized) {
             // Ekranda kalan çeviri yazıları anında kalksın.
@@ -461,6 +483,12 @@ class ScreenCaptureService : Service() {
             projection.stop()
         }
         mediaProjection = null
+
+        // Bekleyen geçmiş yazımını kaybetmeden son halini yaz.
+        historyPersistJob?.cancel()
+        if (_history.value.isNotEmpty()) {
+            writeHistory(_history.value)
+        }
 
         scope.cancel()
         mainHandler.removeCallbacks(finishHiding)
@@ -671,6 +699,7 @@ class ScreenCaptureService : Service() {
         translationCache.clear()
         lastRun = 0L
         lastFrameEnd = 0L
+        unchangedFrameCount = 0
         if (::overlayManager.isInitialized && overlayManager.isOverlayShowing()) {
             overlayManager.showTranslations(emptyList())
             overlayManager.setVisible(true)
@@ -717,22 +746,36 @@ class ScreenCaptureService : Service() {
             }
             CaptureState.IDLE -> {
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastRun < FRAME_INTERVAL_MS) {
+                val interval =
+                    if (unchangedFrameCount >= UNCHANGED_FRAMES_BEFORE_SLOW) {
+                        FRAME_INTERVAL_SLOW_MS
+                    } else {
+                        FRAME_INTERVAL_MS
+                    }
+                if (now - lastRun < interval) {
                     image.close()
                     return
                 }
 
-                val bitmap = image.toBitmapOrNull() ?: return
-
-                val preview = buildPreview(bitmap)
-                val changed = hasChanged(preview)
-
-                if (!changed) {
-                    bitmap.recycle()
+                // Değişim kontrolü doğrudan Image'ın Y (parlaklık) düzleminden
+                // yapılır. Önceden her karede Bitmap üretilip ölçekleniyordu;
+                // artık statik ekranda hiç Bitmap ayrılmıyor.
+                val preview = image.toGrayPreview()
+                if (preview == null) {
+                    image.close()
                     return
                 }
 
-                bitmap.recycle()
+                if (!hasChanged(preview)) {
+                    unchangedFrameCount++
+                    image.close()
+                    return
+                }
+
+                // Değişim var: temiz kare için overlay gizlenir. OCR/çeviri
+                // aşamasında yeni kare zaten Bitmap'e çevrilecek.
+                image.close()
+                unchangedFrameCount = 0
                 lastRun = now
                 overlayRects = emptyList()
                 overlayManager.setVisible(false)
@@ -760,6 +803,7 @@ class ScreenCaptureService : Service() {
             }
             overlayManager.setVisible(true)
             lastPreview = preview
+            unchangedFrameCount = 0
             captureState = CaptureState.IDLE
             isProcessing = false
             lastFrameEnd = SystemClock.elapsedRealtime()
@@ -785,23 +829,53 @@ class ScreenCaptureService : Service() {
                     // tekrar çevrilmez. Önceki sürümde yalnızca "yeni" bloklar
                     // çizildiği için her karede eski çeviriler kayboluyor,
                     // metinler sabit durmuyordu.
-                    val translated = entities.map { entity ->
-                        val key = entity.originalText.trim()
-                        val cached = translationCache[key]
-                        val t = cached ?: runCatching {
-                            translationManager.translate(entity.originalText)
-                        }.onFailure { ex ->
-                            Log.e(TAG, "Çeviri hatası", ex)
-                            setStatus("Çeviri hatası", isError = true)
-                        }.getOrNull()?.also { result ->
-                            if (key.isNotEmpty()) {
-                                if (translationCache.size >= MAX_TRANSLATION_CACHE) {
-                                    translationCache.clear()
+                    val keys = entities.map { it.originalText.trim() }
+                    val uniqueKeys = keys.filter { it.isNotEmpty() }.distinct()
+
+                    // Önbellekte olanlar anında çözülür; olmayanlar en fazla
+                    // TRANSLATION_CONCURRENCY kadar paralel istekle çevrilir.
+                    val resolved = HashMap<String, String?>(uniqueKeys.size)
+                    uniqueKeys.forEach { key ->
+                        translationCache[key]?.let { resolved[key] = it }
+                    }
+                    val missing = uniqueKeys.filter {
+                        it !in resolved && it.any { c -> c.isLetter() }
+                    }
+
+                    if (missing.isNotEmpty()) {
+                        val semaphore = Semaphore(TRANSLATION_CONCURRENCY)
+                        coroutineScope {
+                            missing.map { key ->
+                                async {
+                                    semaphore.withPermit {
+                                        val result = runCatching {
+                                            translationManager.translate(key)
+                                        }.onFailure { ex ->
+                                            Log.e(TAG, "Çeviri hatası", ex)
+                                            setStatus("Çeviri hatası", isError = true)
+                                        }.getOrNull()
+                                        if (result != null && result.isNotBlank()) {
+                                            // Önbellek dolduysa tümünü temizlemek yerine
+                                            // en eski erişilen kaydı at (ani yavaşlama olmasın).
+                                            if (translationCache.size >= MAX_TRANSLATION_CACHE) {
+                                                translationCache.keys.firstOrNull()?.let {
+                                                    translationCache.remove(it)
+                                                }
+                                            }
+                                            translationCache[key] = result
+                                        }
+                                        key to result
+                                    }
                                 }
-                                translationCache[key] = result
+                            }.awaitAll().forEach { (key, result) ->
+                                resolved[key] = result
                             }
                         }
-                        val updated = entity.copy(translatedText = t)
+                    }
+
+                    val translated = entities.map { entity ->
+                        val key = entity.originalText.trim()
+                        val updated = entity.copy(translatedText = resolved[key])
                         Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
                         updated
                     }
@@ -907,10 +981,22 @@ class ScreenCaptureService : Service() {
 
         val updated = (fresh + existing).take(MAX_HISTORY_ENTRIES)
         _history.value = updated
-        persistHistory(updated)
+        scheduleHistoryPersist(updated)
     }
 
-    private fun persistHistory(items: List<TranslationHistoryItem>) {
+    /**
+     * Geçmiş yazımını 1 sn geciktirir. Ekran her değiştiğinde JSON kurup
+     * diske yazmak yerine son değişiklikten sonra tek yazma yapılır.
+     */
+    private fun scheduleHistoryPersist(items: List<TranslationHistoryItem>) {
+        historyPersistJob?.cancel()
+        historyPersistJob = scope.launch {
+            delay(HISTORY_PERSIST_DEBOUNCE_MS)
+            withContext(Dispatchers.IO) { writeHistory(items) }
+        }
+    }
+
+    private fun writeHistory(items: List<TranslationHistoryItem>) {
         runCatching {
             val array = JSONArray()
             items.forEach { item ->
@@ -946,6 +1032,45 @@ class ScreenCaptureService : Service() {
                 "Image->Bitmap dönüşüm süresi=${SystemClock.elapsedRealtime() - convertStart}ms"
             )
         }
+    }
+
+    /**
+     * Image'ın piksel düzleminden 64x36 gri önizleme üretir.
+     * Bitmap oluşturmadan değişim algılamayı mümkün kılar.
+     *
+     * ImageReader `RGBA_8888` ile açıldığı için piksel başına 4 bayt vardır;
+     * okunabilirlik adına R/G/B kanallarından parlaklık hesaplanır.
+     */
+    private fun Image.toGrayPreview(): ByteArray? {
+        val plane = planes.getOrNull(0) ?: return null
+        val buffer = plane.buffer
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        if (width <= 0 || height <= 0 || pixelStride <= 0 || rowStride <= 0) return null
+
+        val gray = ByteArray(PREVIEW_WIDTH * PREVIEW_HEIGHT)
+        val stepX = width.toFloat() / PREVIEW_WIDTH
+        val stepY = height.toFloat() / PREVIEW_HEIGHT
+        for (py in 0 until PREVIEW_HEIGHT) {
+            val srcY = (py * stepY).toInt().coerceIn(0, height - 1)
+            val rowStart = srcY * rowStride
+            for (px in 0 until PREVIEW_WIDTH) {
+                val srcX = (px * stepX).toInt().coerceIn(0, width - 1)
+                val index = rowStart + srcX * pixelStride
+                if (index < 0 || index >= buffer.limit()) continue
+                gray[py * PREVIEW_WIDTH + px] = if (pixelStride >= 3 &&
+                    index + 2 < buffer.limit()
+                ) {
+                    val r = buffer.get(index).toInt() and 0xFF
+                    val g = buffer.get(index + 1).toInt() and 0xFF
+                    val b = buffer.get(index + 2).toInt() and 0xFF
+                    ((r * 299 + g * 587 + b * 114) / 1000).toByte()
+                } else {
+                    buffer.get(index)
+                }
+            }
+        }
+        return gray
     }
 
     private fun buildPreview(bitmap: Bitmap): ByteArray {
