@@ -8,6 +8,7 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Looper
 import android.provider.Settings
 import android.text.Layout
 import android.text.StaticLayout
@@ -29,6 +30,10 @@ class TranslationOverlayView(
 
     // Son iletilen entity listesi (view boyutu değiştiğinde veya stil güncellendiğinde yeniden hesaplama için)
     private var lastEntities: List<TextEntity> = emptyList()
+
+    // Son çizilen içeriğin imzası. Metin ve kutular değişmediyse StaticLayout'lar
+    // yeniden kurulmaz; statik ekranda her karede onlarca layout hesaplanmaz.
+    private var lastSignature: List<String> = emptyList()
 
     // Çizilecek hazır öğeler. StaticLayout setItems'ta bir kez hesaplanır;
     // onDraw'da yeniden kurulmaz (her karede tekrar hesap pahalıydı).
@@ -77,6 +82,8 @@ class TranslationOverlayView(
         this.style = newStyle
         boxPaint.color = newStyle.getEffectiveBackgroundColor()
         textPaint.color = newStyle.textColor
+        // Yazı ölçeği değişmiş olabilir; imzayı geçersiz kılıp yeniden hesapla.
+        lastSignature = emptyList()
         if (lastEntities.isNotEmpty()) {
             setItems(lastEntities)
         } else {
@@ -103,6 +110,8 @@ class TranslationOverlayView(
             "Görünüm ${w}x$h, ekran konumu=(${location[0]}, ${location[1]})"
         )
         if ((w != oldw || h != oldh) && w > 0 && h > 0) {
+            // Ekran boyutu değişti; kutu konumları yeniden hesaplanmalı.
+            lastSignature = emptyList()
             if (lastEntities.isNotEmpty()) {
                 setItems(lastEntities)
             }
@@ -110,13 +119,20 @@ class TranslationOverlayView(
     }
 
     /** Çizilecek listeyi günceller, StaticLayout'ları bir kez hesaplar ve yeniden çizer. */
-    fun setItems(list: List<TextEntity>, newStyle: OverlayStyle? = null) {
-        if (newStyle != null) {
+    fun setItems(list: List<TextEntity>, newStyle: OverlayStyle? = null) {        if (newStyle != null) {
             this.style = newStyle
             boxPaint.color = newStyle.getEffectiveBackgroundColor()
             textPaint.color = newStyle.textColor
         }
         lastEntities = list
+
+        // İçerik aynıysa (statik ekran) yeniden çizim yapma. Stil değiştiyse
+        // yazı ölçeği/rengi değişebileceği için her zaman yeniden hesaplanır.
+        val signature = list.map {
+            "${it.originalText}|${it.translatedText}|${it.boundingBox}"
+        }
+        if (newStyle == null && signature == lastSignature) return
+        lastSignature = signature
 
         val screenWidth = getScreenWidth()
         val screenHeight = getScreenHeight()
@@ -251,6 +267,9 @@ class TranslationOverlayView(
         invalidate()
     }
 
+    /** Ekranda çizilen kutuların gerçek sınırları (değişim algılamada hariç tutulur). */
+    fun drawnBounds(): List<Rect> = drawItems.map { Rect(it.box) }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
@@ -339,8 +358,13 @@ class OverlayManager(
 
         val existing = overlayView
         if (existing != null) {
-            // UI thread'inde emin olmak için post ile güncelle
-            existing.post { existing.setItems(list, this.style) }
+            // Ana thread'deysek doğrudan güncelle; böylece çizilen kutular
+            // (drawnBounds) servis tarafından hemen okunabilir.
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                existing.setItems(list, this.style)
+            } else {
+                existing.post { existing.setItems(list, this.style) }
+            }
             return
         }
 
@@ -394,8 +418,30 @@ class OverlayManager(
             return
         }
         val view = overlayView ?: return
-        view.post {
-            view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        val newVisibility = if (visible) View.VISIBLE else View.INVISIBLE
+        // Ana thread'deysek doğrudan uygula. `post` ile geciktirildiğinde servis
+        // gizleme anını yanlış ölçüyor ve temiz kare gecikiyordu (titreme).
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            view.visibility = newVisibility
+        } else {
+            view.post { view.visibility = newVisibility }
+        }
+    }
+
+    /**
+     * Ekranda görünen çeviri kutularını kaldırır, ancak yöneticiyi kapatmaz.
+     * Duraklatma sırasında kullanılır: sonraki `showTranslations` çağrısı
+     * görünümü yeniden ekleyebilir.
+     */
+    fun clear() {
+        if (released) return
+        val view = overlayView ?: return
+        try {
+            windowManager.removeView(view)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        } finally {
+            overlayView = null
         }
     }
 
@@ -405,15 +451,15 @@ class OverlayManager(
      */
     fun hideOverlay() {
         released = true
-        overlayView?.let { view ->
-            try {
-                windowManager.removeView(view)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } finally {
-                overlayView = null
-            }
-        }
+        clear()
+    }
+
+    /**
+     * Ekranda gerçekten çizilen kutuların sınırları. Servis, değişim algılarken
+     * overlay'in kendi çizimini hariç tutmak için kullanır.
+     */
+    fun drawnBounds(): List<Rect> {
+        return overlayView?.drawnBounds() ?: emptyList()
     }
 
     /**
@@ -421,5 +467,12 @@ class OverlayManager(
      */
     fun isOverlayShowing(): Boolean {
         return overlayView != null
+    }
+
+    /**
+     * Overlay görünümü gerçekten görünür durumda mı? (View var ama gizli olabilir.)
+     */
+    fun isVisible(): Boolean {
+        return overlayView?.visibility == View.VISIBLE
     }
 }
