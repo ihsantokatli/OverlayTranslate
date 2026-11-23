@@ -1209,86 +1209,99 @@ class ScreenCaptureService : Service() {
 
                 val translateStart = SystemClock.elapsedRealtime()
                 scope.launch {
-                    // Ekrandaki tüm bloklar çevrilip çizilir; önbellekte olanlar
-                    // tekrar çevrilmez. Önceki sürümde yalnızca "yeni" bloklar
-                    // çizildiği için her karede eski çeviriler kayboluyor,
-                    // metinler sabit durmuyordu.
-                    val keys = entities.map { it.originalText.trim() }
-                    val uniqueKeys = keys.filter { it.isNotEmpty() }.distinct()
+                    val translated = try {
+                        // Ekrandaki tüm bloklar çevrilip çizilir; önbellekte olanlar
+                        // tekrar çevrilmez. Önceki sürümde yalnızca "yeni" bloklar
+                        // çizildiği için her karede eski çeviriler kayboluyor,
+                        // metinler sabit durmuyordu.
+                        val keys = entities.map { it.originalText.trim() }
+                        val uniqueKeys = keys.filter { it.isNotEmpty() }.distinct()
 
-                    // Önbellekte olanlar anında çözülür; olmayanlar en fazla
-                    // TRANSLATION_CONCURRENCY kadar paralel istekle çevrilir.
-                    val resolved = HashMap<String, String?>(uniqueKeys.size)
-                    uniqueKeys.forEach { key ->
-                        translationCache[key]?.let { resolved[key] = it }
-                    }
-                    val missing = uniqueKeys.filter {
-                        it !in resolved && it.any { c -> c.isLetter() }
-                    }
+                        // Önbellekte olanlar anında çözülür; olmayanlar en fazla
+                        // TRANSLATION_CONCURRENCY kadar paralel istekle çevrilir.
+                        val resolved = HashMap<String, String?>(uniqueKeys.size)
+                        uniqueKeys.forEach { key ->
+                            translationCache[key]?.let { resolved[key] = it }
+                        }
+                        val missing = uniqueKeys.filter {
+                            it !in resolved && it.any { c -> c.isLetter() }
+                        }
 
-                    if (missing.isNotEmpty()) {
-                        val semaphore = Semaphore(TRANSLATION_CONCURRENCY)
-                        coroutineScope {
-                            missing.map { key ->
-                                async {
-                                    semaphore.withPermit {
-                                        val result = try {
-                                            withTimeout(TRANSLATION_TIMEOUT_MS) {
-                                                translationManager.translate(key)
-                                            }
-                                        } catch (timeout: TimeoutCancellationException) {
-                                            Log.w(TAG, "Çeviri zaman aşımı: $key")
-                                            null
-                                        } catch (cancellation: CancellationException) {
-                                            throw cancellation
-                                        } catch (exception: Exception) {
-                                            Log.e(TAG, "Çeviri hatası", exception)
-                                            setStatus("Çeviri hatası", isError = true)
-                                            null
-                                        }
-                                        if (result != null && result.isNotBlank()) {
-                                            // Önbellek dolduysa tümünü temizlemek yerine
-                                            // en eski erişilen kaydı at (ani yavaşlama olmasın).
-                                            if (translationCache.size >= MAX_TRANSLATION_CACHE) {
-                                                translationCache.keys.firstOrNull()?.let {
-                                                    translationCache.remove(it)
+                        if (missing.isNotEmpty()) {
+                            val semaphore = Semaphore(TRANSLATION_CONCURRENCY)
+                            coroutineScope {
+                                missing.map { key ->
+                                    async {
+                                        semaphore.withPermit {
+                                            val result = try {
+                                                withTimeout(TRANSLATION_TIMEOUT_MS) {
+                                                    translationManager.translate(key)
                                                 }
+                                            } catch (timeout: TimeoutCancellationException) {
+                                                Log.w(TAG, "Çeviri zaman aşımı: $key")
+                                                null
+                                            } catch (cancellation: CancellationException) {
+                                                throw cancellation
+                                            } catch (exception: Exception) {
+                                                Log.e(TAG, "Çeviri hatası", exception)
+                                                setStatus("Çeviri hatası", isError = true)
+                                                null
                                             }
-                                            translationCache[key] = result
+                                            if (result != null && result.isNotBlank()) {
+                                                // Önbellek dolduysa tümünü temizlemek yerine
+                                                // en eski erişilen kaydı at (ani yavaşlama olmasın).
+                                                if (translationCache.size >= MAX_TRANSLATION_CACHE) {
+                                                    translationCache.keys.firstOrNull()?.let {
+                                                        translationCache.remove(it)
+                                                    }
+                                                }
+                                                translationCache[key] = result
+                                            }
+                                            key to result
                                         }
-                                        key to result
                                     }
+                                }.awaitAll().forEach { (key, result) ->
+                                    resolved[key] = result
                                 }
-                            }.awaitAll().forEach { (key, result) ->
-                                resolved[key] = result
                             }
                         }
+
+                        val translateMs = SystemClock.elapsedRealtime() - translateStart
+                        val totalMs = SystemClock.elapsedRealtime() - frameStart
+                        Log.d(
+                            "PERF",
+                            "Çeviri süresi=${translateMs}ms, " +
+                                "toplam kare süresi=${totalMs}ms"
+                        )
+
+                        entities.map { entity ->
+                            val key = entity.originalText.trim()
+                            val updated = entity.copy(translatedText = resolved[key])
+                            Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
+                            updated
+                        }
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (exception: Exception) {
+                        Log.e(TAG, "Çeviri hattı hatası", exception)
+                        setStatus("Çeviri hatası", isError = true)
+                        null
+                    } finally {
+                        // Hata ve iptal yollarında da Bitmap serbest bırakılır.
+                        bitmap.recycle()
                     }
 
-                    val translated = entities.map { entity ->
-                        val key = entity.originalText.trim()
-                        val updated = entity.copy(translatedText = resolved[key])
-                        Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
-                        updated
-                    }
-
-                    val translateMs = SystemClock.elapsedRealtime() - translateStart
-                    val totalMs = SystemClock.elapsedRealtime() - frameStart
-                    Log.d(
-                        "PERF",
-                        "Çeviri süresi=${translateMs}ms, " +
-                            "toplam kare süresi=${totalMs}ms"
-                    )
-
-                    bitmap.recycle()
                     if (generation != captureGeneration) return@launch
                     finishFrame(translated)
                 }
             },
             onFailure = { exception ->
                 Log.e("OCR", "OCR hatası", exception)
-                bitmap.recycle()
-                finishFrame(null)
+                try {
+                    finishFrame(null)
+                } finally {
+                    bitmap.recycle()
+                }
             }
         )
     }
