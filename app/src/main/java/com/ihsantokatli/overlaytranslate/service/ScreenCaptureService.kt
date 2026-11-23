@@ -39,6 +39,7 @@ import com.ihsantokatli.overlaytranslate.overlay.OverlayStyle
 import com.ihsantokatli.overlaytranslate.translation.TranslationManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -53,6 +54,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -75,6 +77,10 @@ class ScreenCaptureService : Service() {
         private const val MAX_TRANSLATION_CACHE = 500
         // Aynı anda en fazla kaç çeviri isteği (ML Kit istemcisi tek nesne).
         private const val TRANSLATION_CONCURRENCY = 3
+        // OCR/çeviri hattı bu sürede sonuç üretmezse PROCESSING durumunu bırak.
+        private const val PROCESSING_TIMEOUT_MS = 20_000L
+        // Tek bir çeviri isteği bu süreyi aşarsa atlanır; awaitAll takılmaz.
+        private const val TRANSLATION_TIMEOUT_MS = 5_000L
         private const val HISTORY_PERSIST_DEBOUNCE_MS = 1000L
 
         private const val PREVIEW_WIDTH = 64
@@ -249,6 +255,35 @@ class ScreenCaptureService : Service() {
     // OCR'a verilen karenin önizlemesi. Sonucun hâlâ geçerli olup olmadığını
     // anlamak için en yeni kare önizlemesiyle karşılaştırılır.
     private var processingPreview: ByteArray? = null
+
+    // OCR/çeviri bir nedenle tamamlanmazsa PROCESSING sonsuza kadar açık kalır
+    // ve overlay gizli kalır. Bu zamanlayıcı hattı serbest bırakır.
+    private val processingTimeout = Runnable {
+        if (captureState != CaptureState.PROCESSING) return@Runnable
+        val generation = processingGeneration ?: return@Runnable
+        if (generation != captureGeneration) return@Runnable
+        Log.w(TAG, "OCR/çeviri zaman aşımı; kare atlanıyor")
+        setStatus("Çeviri gecikti, yeniden deneniyor")
+        // Geç gelen OCR/çeviri sonuçlarının çizilmesini engelle.
+        captureGeneration++
+        closePendingImage()
+        pendingPreview = null
+        processingPreview = null
+        processingGeneration = null
+        lastPreview = null
+        lastRun = 0L
+        lastFrameEnd = SystemClock.elapsedRealtime()
+        captureState = CaptureState.IDLE
+        isProcessing = false
+        // Eski çevirileri geri göster; bir sonraki kare yeni çeviriyi getirir.
+        if (::overlayManager.isInitialized) {
+            overlayManager.setVisible(true)
+        }
+    }
+
+    // Zaman aşımının hangi kareye ait olduğunu tutar (eski kareler geçersiz).
+    @Volatile
+    private var processingGeneration: Long? = null
 
     private val settleTimeout = Runnable {
         if (captureState == CaptureState.SETTLING) {
@@ -471,6 +506,7 @@ class ScreenCaptureService : Service() {
 
         captureGeneration++
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
         closePendingImage()
         settlePreview = null
         processingPreview = null
@@ -555,6 +591,7 @@ class ScreenCaptureService : Service() {
         _isPaused.value = false
         captureGeneration++
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
         closePendingImage()
         settlePreview = null
         processingPreview = null
@@ -626,6 +663,7 @@ class ScreenCaptureService : Service() {
 
         scope.cancel()
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
         closePendingImage()
         captureState = CaptureState.IDLE
         if (::ocrManager.isInitialized) {
@@ -862,6 +900,7 @@ class ScreenCaptureService : Service() {
     private fun resetFrameStateForResize() {
         captureGeneration++
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
         closePendingImage()
         settlePreview = null
         processingPreview = null
@@ -967,6 +1006,7 @@ class ScreenCaptureService : Service() {
                 cleanFrameConfirmed = false
                 hideStartedAtNanos = 0L
                 mainHandler.removeCallbacks(settleTimeout)
+                mainHandler.removeCallbacks(processingTimeout)
                 startProcessing(image, preview, captureGeneration)
             }
             CaptureState.IDLE -> {
@@ -1034,6 +1074,9 @@ class ScreenCaptureService : Service() {
      */
     private fun startProcessing(image: Image, preview: ByteArray, generation: Long) {
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
+        mainHandler.postDelayed(processingTimeout, PROCESSING_TIMEOUT_MS)
+        processingGeneration = generation
         captureState = CaptureState.PROCESSING
         isProcessing = true
         processingPreview = preview
@@ -1041,6 +1084,8 @@ class ScreenCaptureService : Service() {
 
         val bitmap = image.toBitmapOrNull() ?: run {
             Log.w(TAG, "Temiz kare Bitmap'e çevrilemedi")
+            mainHandler.removeCallbacks(processingTimeout)
+            processingGeneration = null
             processingPreview = null
             // Eski çeviriler yeni içerikle hizasız; gizli bırak ve yeniden dene.
             captureState = CaptureState.IDLE
@@ -1061,6 +1106,8 @@ class ScreenCaptureService : Service() {
         )
 
         fun finishFrame(redraw: List<TextEntity>?) {
+            mainHandler.removeCallbacks(processingTimeout)
+            processingGeneration = null
             if (generation != captureGeneration) {
                 closePendingImage()
                 return
@@ -1168,12 +1215,20 @@ class ScreenCaptureService : Service() {
                             missing.map { key ->
                                 async {
                                     semaphore.withPermit {
-                                        val result = runCatching {
-                                            translationManager.translate(key)
-                                        }.onFailure { ex ->
-                                            Log.e(TAG, "Çeviri hatası", ex)
+                                        val result = try {
+                                            withTimeout(TRANSLATION_TIMEOUT_MS) {
+                                                translationManager.translate(key)
+                                            }
+                                        } catch (timeout: TimeoutCancellationException) {
+                                            Log.w(TAG, "Çeviri zaman aşımı: $key")
+                                            null
+                                        } catch (cancellation: CancellationException) {
+                                            throw cancellation
+                                        } catch (exception: Exception) {
+                                            Log.e(TAG, "Çeviri hatası", exception)
                                             setStatus("Çeviri hatası", isError = true)
-                                        }.getOrNull()
+                                            null
+                                        }
                                         if (result != null && result.isNotBlank()) {
                                             // Önbellek dolduysa tümünü temizlemek yerine
                                             // en eski erişilen kaydı at (ani yavaşlama olmasın).
@@ -1548,6 +1603,7 @@ class ScreenCaptureService : Service() {
         captureGeneration++
         closePendingImage()
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
         settlePreview = null
         processingPreview = null
         preHidePreview = null
