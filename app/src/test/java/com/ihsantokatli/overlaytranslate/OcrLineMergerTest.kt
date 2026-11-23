@@ -68,11 +68,56 @@ class OcrLineMergerTest {
     }
 
     @Test
-    fun ayriCumlelerBirlesmez() {
+    fun ayriBloklardakiCumlelerBuyukBosluktaBirlesmez() {
         val merged = OcrLineMerger.merge(
             listOf(
                 line("Birinci cümle.", 100, 100, 500, 130),
-                line("İkinci cümle.", 100, 135, 500, 165)
+                line("İkinci cümle.", 100, 250, 500, 280)
+            )
+        )
+
+        assertEquals(2, merged.size)
+    }
+
+    @Test
+    fun ayniBalondakiBirdenCokCumleTekParagrafOlur() {
+        val merged = OcrLineMerger.merge(
+            listOf(
+                OcrLine("Merhaba, bugün hava güzel.", 100, 100, 500, 160, groupId = 7),
+                OcrLine("Hadi dışarı çıkalım.", 100, 180, 480, 240, groupId = 7)
+            )
+        )
+
+        assertEquals(1, merged.size)
+        assertEquals(
+            "Merhaba, bugün hava güzel. Hadi dışarı çıkalım.",
+            merged[0].text
+        )
+    }
+
+    @Test
+    fun webtoonBuyukFontluGenisArlikliSatirlarBirlesir() {
+        val merged = OcrLineMerger.merge(
+            listOf(
+                OcrLine("Bak", 320, 100, 680, 160, groupId = 3),
+                OcrLine("orada ne", 260, 185, 740, 245, groupId = 3),
+                OcrLine("oluyor?", 380, 270, 620, 330, groupId = 3)
+            )
+        )
+
+        assertEquals(1, merged.size)
+        assertEquals("Bak orada ne oluyor?", merged[0].text)
+        assertEquals(260, merged[0].left)
+        assertEquals(740, merged[0].right)
+        assertEquals(330, merged[0].bottom)
+    }
+
+    @Test
+    fun ayriBalonlarBirlesmez() {
+        val merged = OcrLineMerger.merge(
+            listOf(
+                OcrLine("Birinci balon", 100, 100, 400, 160, groupId = 1),
+                OcrLine("İkinci balon", 100, 400, 400, 460, groupId = 2)
             )
         )
 

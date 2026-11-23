@@ -9,7 +9,10 @@ data class OcrLine(
     val left: Int,
     val top: Int,
     val right: Int,
-    val bottom: Int
+    val bottom: Int,
+    // ML Kit'in hangi metin bloğundan geldiği. Aynı blok (çoğunlukla aynı
+    // balon/paragraf) içindeki satırlar daha esnek birleştirilir.
+    val groupId: Int = -1
 ) {
     val width: Int get() = right - left
     val height: Int get() = bottom - top
@@ -21,10 +24,15 @@ data class OcrLine(
  * ML Kit bazen sarılmış bir cümleyi 2-3-2-1 gibi ayrı satır/blok olarak
  * döndürür. Bu durumda her satır ayrı çevrilip ayrı kutuya çizilir ve cümle
  * bölünmüş görünür. Birleştirme şu ölçütleri kullanır:
- * - dikey aralık satır yüksekliğine göre küçük olmalı,
+ * - dikey aralık satır yüksekliğine göre makul olmalı,
  * - yatay örtüşme olmalı (yan yana sütunlar birleşmez),
  * - satır yükseklikleri benzer olmalı,
- * - önceki satır cümle sonuyla bitip yeni satır büyük harfle başlamamalı.
+ * - madde işareti ayrı maddeyi gösterir.
+ *
+ * Aynı ML Kit bloğundan (çoğunlukla aynı konuşma balonu/paragrafı) gelen
+ * satırlarda aralık ve örtüşme kuralları esnetilir; cümle sonu olsa bile
+ * satırlar tek paragraf olarak birleştirilir. Webtoon gibi büyük fontlu ve
+ * satır aralığı geniş metinlerde asıl amaç budur.
  */
 object OcrLineMerger {
 
@@ -67,26 +75,37 @@ object OcrLineMerger {
     private fun canMerge(above: OcrLine, below: OcrLine): Boolean {
         val maxHeight = maxOf(above.height, below.height, 1)
         val gap = below.top - above.bottom
-        // Dikey aralık çok fazlaysa ayrı paragraf/bloktur.
-        if (gap < -(maxHeight / 3) || gap > maxHeight * 0.9f) return false
+        val sameGroup = above.groupId >= 0 && above.groupId == below.groupId
 
-        // Satır yükseklikleri birbirinden çok farklıysa aynı cümleye ait değildir.
+        // Aynı balon/paragraf içinde satır aralığı daha geniş olabilir.
+        // Blok ayrı olsa bile webtoon'da büyük font nedeniyle aralık 2 satır
+        // yüksekliğine kadar çıkabiliyor.
+        val maxGapFactor = if (sameGroup) 3.0f else 2.2f
+        val minOverlap = if (sameGroup) 0.15f else 0.30f
+        if (gap < -(maxHeight / 2) || gap > maxHeight * maxGapFactor) return false
+
         val minHeight = minOf(above.height, below.height)
-        if (minHeight.toFloat() / maxHeight < 0.6f) return false
+        if (minHeight.toFloat() / maxHeight < 0.5f) return false
 
         // Yan yana sütunların birleşmemesi için yatay örtüşme gerekir.
         val overlap = minOf(above.right, below.right) - maxOf(above.left, below.left)
         val minWidth = minOf(above.width, below.width)
-        if (minWidth <= 0 || overlap.toFloat() / minWidth < 0.4f) return false
+        if (minWidth <= 0 || overlap.toFloat() / minWidth < minOverlap) return false
 
-        // Yeni satır madde işaretiyle başlıyorsa ayrı maddedir.
         val next = below.text.firstOrNull() ?: return false
+        // Madde işaretiyle başlayan satır ayrı maddedir.
         if (next in BULLET_PREFIX) return false
 
-        // Önceki satır noktalı bitip yeni satır büyük harfle başlıyorsa
-        // ayrı cümledir.
-        val previous = above.text.lastOrNull() ?: return false
-        if (previous in SENTENCE_END && next.isUpperCase()) return false
+        // Farklı bloklarda ve belirgin boşluk varsa yeni cümle sayılır.
+        // Aynı blokta cümle sonu olsa bile paragrafı bölmeyiz.
+        if (!sameGroup) {
+            val previous = above.text.lastOrNull() ?: return false
+            if (previous in SENTENCE_END && next.isUpperCase() &&
+                gap > maxHeight * 0.8f
+            ) {
+                return false
+            }
+        }
 
         return true
     }
