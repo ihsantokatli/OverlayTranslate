@@ -129,13 +129,21 @@ class TranslationManager(
             }
             val conditions = conditionsBuilder.build()
 
-            translator.downloadModelIfNeeded(conditions)
-                .addOnSuccessListener {
-                    if (continuation.isActive) continuation.resume(true)
+            try {
+                translator.downloadModelIfNeeded(conditions)
+                    .addOnSuccessListener {
+                        if (continuation.isActive) continuation.resume(true)
+                    }
+                    .addOnFailureListener { exception ->
+                        if (continuation.isActive) continuation.resumeWithException(exception)
+                    }
+            } catch (exception: Exception) {
+                // ML Kit çağrısı senkron hata verirse coroutine hiç devam
+                // edemez; hatayı ileterek askıda kalmayı önle.
+                if (continuation.isActive) {
+                    continuation.resumeWithException(exception)
                 }
-                .addOnFailureListener { exception ->
-                    if (continuation.isActive) continuation.resumeWithException(exception)
-                }
+            }
         }
 
     /**
@@ -236,36 +244,45 @@ class TranslationManager(
 
         // Kilit dışı: İlk istek ise ML Kit çeviri işlemini başlat
         if (shouldStartTranslation) {
-            translator.translate(trimmedText)
-                .addOnSuccessListener { translatedText ->
-                    val waiters: List<TranslationCallback>
-                    synchronized(lock) {
-                        // Başarılı sonucu LRU önbelleğe yaz (maks 500 kayıt)
-                        translationCache.put(trimmedText, translatedText)
-                        // Bekleyenler listesinden çıkar
-                        waiters = inFlightRequests.remove(trimmedText).orEmpty()
+            try {
+                translator.translate(trimmedText)
+                    .addOnSuccessListener { translatedText ->
+                        val waiters: List<TranslationCallback>
+                        synchronized(lock) {
+                            // Başarılı sonucu LRU önbelleğe yaz (maks 500 kayıt)
+                            translationCache.put(trimmedText, translatedText)
+                            // Bekleyenler listesinden çıkar
+                            waiters = inFlightRequests.remove(trimmedText).orEmpty()
+                        }
+                        // Kilit dışındayken tüm bekleyenlere sonucu ilet
+                        for (waiter in waiters) {
+                            try {
+                                waiter.onSuccess(translatedText)
+                            } catch (_: Throwable) {}
+                        }
                     }
-                    // Kilit dışındayken tüm bekleyenlere sonucu ilet
-                    for (waiter in waiters) {
-                        try {
-                            waiter.onSuccess(translatedText)
-                        } catch (_: Throwable) {}
+                    .addOnFailureListener { exception ->
+                        failWaiters(trimmedText, exception)
                     }
-                }
-                .addOnFailureListener { exception ->
-                    val waiters: List<TranslationCallback>
-                    synchronized(lock) {
-                        // Başarısız çeviriler cache'e YAZILMAZ.
-                        // Sonraki çağrının yeniden deneyebilmesi için istek bekleme listesinden çıkarılır.
-                        waiters = inFlightRequests.remove(trimmedText).orEmpty()
-                    }
-                    // Kilit dışındayken tüm bekleyenlere hatayı ilet
-                    for (waiter in waiters) {
-                        try {
-                            waiter.onError(exception)
-                        } catch (_: Throwable) {}
-                    }
-                }
+            } catch (exception: Exception) {
+                // translator.close() sonrası gibi durumlarda ML Kit çağrısı
+                // senkron hata verir. Bekleyenler listesi temizlenmezse aynı
+                // metin için gelen sonraki istekler sonsuza kadar bekler.
+                failWaiters(trimmedText, exception)
+            }
+        }
+    }
+
+    /** Bekleyen tüm istekleri hata ile bitirir ve in-flight kaydını kaldırır. */
+    private fun failWaiters(trimmedText: String, exception: Exception) {
+        val waiters: List<TranslationCallback>
+        synchronized(lock) {
+            waiters = inFlightRequests.remove(trimmedText).orEmpty()
+        }
+        for (waiter in waiters) {
+            try {
+                waiter.onError(exception)
+            } catch (_: Throwable) {}
         }
     }
 

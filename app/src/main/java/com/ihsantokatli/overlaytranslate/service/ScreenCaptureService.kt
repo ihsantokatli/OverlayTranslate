@@ -37,7 +37,9 @@ import com.ihsantokatli.overlaytranslate.overlay.FloatingBubbleManager
 import com.ihsantokatli.overlaytranslate.overlay.OverlayManager
 import com.ihsantokatli.overlaytranslate.overlay.OverlayStyle
 import com.ihsantokatli.overlaytranslate.translation.TranslationManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -52,6 +54,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -74,6 +77,12 @@ class ScreenCaptureService : Service() {
         private const val MAX_TRANSLATION_CACHE = 500
         // Aynı anda en fazla kaç çeviri isteği (ML Kit istemcisi tek nesne).
         private const val TRANSLATION_CONCURRENCY = 3
+        // OCR/çeviri hattı bu sürede sonuç üretmezse PROCESSING durumunu bırak.
+        private const val PROCESSING_TIMEOUT_MS = 20_000L
+        // Tek bir çeviri isteği bu süreyi aşarsa atlanır; awaitAll takılmaz.
+        private const val TRANSLATION_TIMEOUT_MS = 5_000L
+        // OCR başarısızsa bir sonraki denemeden önce beklenecek süre.
+        private const val OCR_RETRY_DELAY_MS = 1_000L
         private const val HISTORY_PERSIST_DEBOUNCE_MS = 1000L
 
         private const val PREVIEW_WIDTH = 64
@@ -196,6 +205,11 @@ class ScreenCaptureService : Service() {
     @Volatile
     private var paused = false
 
+    // Çeviri modeli hazır olmadan yakalama başlatılmaz; ilk karenin
+    // çevirisi model indirmesiyle yarışmasın.
+    @Volatile
+    private var modelReady = false
+
     @Volatile
     private var isProcessing = false
 
@@ -243,6 +257,35 @@ class ScreenCaptureService : Service() {
     // OCR'a verilen karenin önizlemesi. Sonucun hâlâ geçerli olup olmadığını
     // anlamak için en yeni kare önizlemesiyle karşılaştırılır.
     private var processingPreview: ByteArray? = null
+
+    // OCR/çeviri bir nedenle tamamlanmazsa PROCESSING sonsuza kadar açık kalır
+    // ve overlay gizli kalır. Bu zamanlayıcı hattı serbest bırakır.
+    private val processingTimeout = Runnable {
+        if (captureState != CaptureState.PROCESSING) return@Runnable
+        val generation = processingGeneration ?: return@Runnable
+        if (generation != captureGeneration) return@Runnable
+        Log.w(TAG, "OCR/çeviri zaman aşımı; kare atlanıyor")
+        setStatus("Çeviri gecikti, yeniden deneniyor")
+        // Geç gelen OCR/çeviri sonuçlarının çizilmesini engelle.
+        captureGeneration++
+        closePendingImage()
+        pendingPreview = null
+        processingPreview = null
+        processingGeneration = null
+        lastPreview = null
+        lastRun = 0L
+        lastFrameEnd = SystemClock.elapsedRealtime()
+        captureState = CaptureState.IDLE
+        isProcessing = false
+        // Eski çevirileri geri göster; bir sonraki kare yeni çeviriyi getirir.
+        if (::overlayManager.isInitialized) {
+            overlayManager.setVisible(true)
+        }
+    }
+
+    // Zaman aşımının hangi kareye ait olduğunu tutar (eski kareler geçersiz).
+    @Volatile
+    private var processingGeneration: Long? = null
 
     private val settleTimeout = Runnable {
         if (captureState == CaptureState.SETTLING) {
@@ -426,21 +469,14 @@ class ScreenCaptureService : Service() {
         translationManager = TranslationManager(sourceLang, targetLang)
 
         setStatus("Çeviri modeli indiriliyor...")
-        scope.launch {
-            runCatching { translationManager.downloadModelIfNeeded() }
-                .onSuccess { setStatus("Hazır") }
-                .onFailure { e ->
-                    Log.e(TAG, "Çeviri modeli indirilemedi", e)
-                    setStatus("Model indirilemedi", isError = true)
-                }
-        }
+        updateNotification("Çeviri modeli indiriliyor...")
 
         _isRunning.value = true
         _isPaused.value = false
         paused = false
         floatingBubble?.setRunning(true)
 
-        startScreenCapture()
+        startCaptureWhenModelReady()
 
         return START_NOT_STICKY
     }
@@ -472,6 +508,7 @@ class ScreenCaptureService : Service() {
 
         captureGeneration++
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
         closePendingImage()
         settlePreview = null
         processingPreview = null
@@ -504,6 +541,31 @@ class ScreenCaptureService : Service() {
     private fun resumeCapture() {
         if (!paused) return
 
+        // Model indirmesi sürerken veya indirme bitmiş ama yakalama henüz
+        // başlamamışken "Devam Et"e basılabilir. VirtualDisplay yoksa normal
+        // devam yolu uygulanamaz; model hazırsa yakalamayı burada başlat.
+        if (virtualDisplay == null) {
+            if (mediaProjection == null) {
+                openAppForRestart()
+                setStatus("Devam etmek için uygulamayı açın", isError = true)
+                return
+            }
+
+            paused = false
+            _isPaused.value = false
+            _isRunning.value = true
+            floatingBubble?.setRunning(true)
+            if (modelReady) {
+                setStatus("Hazır")
+                updateNotification("Ekrandaki metinler çevriliyor")
+                startScreenCapture()
+            } else {
+                setStatus("Çeviri modeli indiriliyor...")
+                updateNotification("Çeviri modeli indiriliyor...")
+            }
+            return
+        }
+
         val display = virtualDisplay
         val size = pendingCaptureSize ?: getCurrentDisplaySize()
         if (display == null || mediaProjection == null || size == null) {
@@ -523,7 +585,7 @@ class ScreenCaptureService : Service() {
         Log.i(
             TAG,
             "Devam hazırlanıyor: ${size.width}x${size.height}, " +
-                "display=${display != null}, projection=${mediaProjection != null}"
+                "projection=${mediaProjection != null}"
         )
 
         // İlk kare "değişti" sayılıp hemen işlensin diye kare durumu sıfırlanır.
@@ -531,6 +593,7 @@ class ScreenCaptureService : Service() {
         _isPaused.value = false
         captureGeneration++
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
         closePendingImage()
         settlePreview = null
         processingPreview = null
@@ -602,6 +665,7 @@ class ScreenCaptureService : Service() {
 
         scope.cancel()
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
         closePendingImage()
         captureState = CaptureState.IDLE
         if (::ocrManager.isInitialized) {
@@ -671,6 +735,43 @@ class ScreenCaptureService : Service() {
             getSystemService(NotificationManager::class.java)
                 .notify(NOTIFICATION_ID, createNotification(text))
         }.onFailure { Log.w(TAG, "Bildirim güncellenemedi", it) }
+    }
+
+    /**
+     * Çeviri modeli hazır olduktan sonra yakalamayı başlatır. Model
+     * indirilirken yakalama açılırsa ilk kare çevrilemez; bu yüzden sıra
+     * garanti edilir. İndirme sürerken kullanıcı duraklattıysa yakalama
+     * başlatılmaz, "Devam Et" beklenir.
+     */
+    private fun startCaptureWhenModelReady() {
+        scope.launch {
+            val ready = try {
+                translationManager.downloadModelIfNeeded()
+                true
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (exception: Exception) {
+                Log.e(TAG, "Çeviri modeli indirilemedi", exception)
+                false
+            }
+
+            modelReady = ready
+            if (!ready) {
+                setStatus(
+                    "Model indirilemedi. İnterneti kontrol edip yeniden deneyin.",
+                    isError = true
+                )
+                updateNotification("Çeviri modeli indirilemedi")
+                stopSelf()
+                return@launch
+            }
+
+            if (paused) return@launch
+
+            setStatus("Hazır")
+            updateNotification("Ekrandaki metinler çevriliyor")
+            startScreenCapture()
+        }
     }
 
     private fun startScreenCapture() {
@@ -801,6 +902,7 @@ class ScreenCaptureService : Service() {
     private fun resetFrameStateForResize() {
         captureGeneration++
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
         closePendingImage()
         settlePreview = null
         processingPreview = null
@@ -906,6 +1008,7 @@ class ScreenCaptureService : Service() {
                 cleanFrameConfirmed = false
                 hideStartedAtNanos = 0L
                 mainHandler.removeCallbacks(settleTimeout)
+                mainHandler.removeCallbacks(processingTimeout)
                 startProcessing(image, preview, captureGeneration)
             }
             CaptureState.IDLE -> {
@@ -973,6 +1076,9 @@ class ScreenCaptureService : Service() {
      */
     private fun startProcessing(image: Image, preview: ByteArray, generation: Long) {
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
+        mainHandler.postDelayed(processingTimeout, PROCESSING_TIMEOUT_MS)
+        processingGeneration = generation
         captureState = CaptureState.PROCESSING
         isProcessing = true
         processingPreview = preview
@@ -980,11 +1086,21 @@ class ScreenCaptureService : Service() {
 
         val bitmap = image.toBitmapOrNull() ?: run {
             Log.w(TAG, "Temiz kare Bitmap'e çevrilemedi")
+            mainHandler.removeCallbacks(processingTimeout)
+            processingGeneration = null
             processingPreview = null
-            // Eski çeviriler yeni içerikle hizasız; gizli bırak ve yeniden dene.
+            pendingPreview = null
+            closePendingImage()
+            // Ekran yazısız kalmasın: mevcut kutular geçici olarak geri gösterilir.
+            // lastPreview sıfırlandığı için bir sonraki kare yeni çeviriyi dener.
+            if (::overlayManager.isInitialized) {
+                overlayManager.setVisible(true)
+            }
+            hideStartedAtNanos = 0L
+            lastPreview = null
+            lastRun = 0L
             captureState = CaptureState.IDLE
             isProcessing = false
-            lastRun = 0L
             return
         }
         processFrame(bitmap, preview, generation)
@@ -1000,6 +1116,8 @@ class ScreenCaptureService : Service() {
         )
 
         fun finishFrame(redraw: List<TextEntity>?) {
+            mainHandler.removeCallbacks(processingTimeout)
+            processingGeneration = null
             if (generation != captureGeneration) {
                 closePendingImage()
                 return
@@ -1061,7 +1179,14 @@ class ScreenCaptureService : Service() {
                 // Yanlış yazı göstermek yerine gizli bırak.
                 overlayRects = emptyList()
             }
-            lastPreview = preview
+            // OCR hatasında son kare sıfırlanmazsa statik ekranda değişim
+            // algılanmaz ve overlay sonsuza kadar gizli kalır. Son kare
+            // sıfırlanıp kısa bir bekleme ile yeniden deneme sağlanır.
+            val ocrFailed = redraw == null
+            lastPreview = if (ocrFailed) null else preview
+            if (ocrFailed) {
+                lastRun = SystemClock.elapsedRealtime() + OCR_RETRY_DELAY_MS
+            }
             unchangedFrameCount = 0
             captureState = CaptureState.IDLE
             isProcessing = false
@@ -1084,78 +1209,99 @@ class ScreenCaptureService : Service() {
 
                 val translateStart = SystemClock.elapsedRealtime()
                 scope.launch {
-                    // Ekrandaki tüm bloklar çevrilip çizilir; önbellekte olanlar
-                    // tekrar çevrilmez. Önceki sürümde yalnızca "yeni" bloklar
-                    // çizildiği için her karede eski çeviriler kayboluyor,
-                    // metinler sabit durmuyordu.
-                    val keys = entities.map { it.originalText.trim() }
-                    val uniqueKeys = keys.filter { it.isNotEmpty() }.distinct()
+                    val translated = try {
+                        // Ekrandaki tüm bloklar çevrilip çizilir; önbellekte olanlar
+                        // tekrar çevrilmez. Önceki sürümde yalnızca "yeni" bloklar
+                        // çizildiği için her karede eski çeviriler kayboluyor,
+                        // metinler sabit durmuyordu.
+                        val keys = entities.map { it.originalText.trim() }
+                        val uniqueKeys = keys.filter { it.isNotEmpty() }.distinct()
 
-                    // Önbellekte olanlar anında çözülür; olmayanlar en fazla
-                    // TRANSLATION_CONCURRENCY kadar paralel istekle çevrilir.
-                    val resolved = HashMap<String, String?>(uniqueKeys.size)
-                    uniqueKeys.forEach { key ->
-                        translationCache[key]?.let { resolved[key] = it }
-                    }
-                    val missing = uniqueKeys.filter {
-                        it !in resolved && it.any { c -> c.isLetter() }
-                    }
+                        // Önbellekte olanlar anında çözülür; olmayanlar en fazla
+                        // TRANSLATION_CONCURRENCY kadar paralel istekle çevrilir.
+                        val resolved = HashMap<String, String?>(uniqueKeys.size)
+                        uniqueKeys.forEach { key ->
+                            translationCache[key]?.let { resolved[key] = it }
+                        }
+                        val missing = uniqueKeys.filter {
+                            it !in resolved && it.any { c -> c.isLetter() }
+                        }
 
-                    if (missing.isNotEmpty()) {
-                        val semaphore = Semaphore(TRANSLATION_CONCURRENCY)
-                        coroutineScope {
-                            missing.map { key ->
-                                async {
-                                    semaphore.withPermit {
-                                        val result = runCatching {
-                                            translationManager.translate(key)
-                                        }.onFailure { ex ->
-                                            Log.e(TAG, "Çeviri hatası", ex)
-                                            setStatus("Çeviri hatası", isError = true)
-                                        }.getOrNull()
-                                        if (result != null && result.isNotBlank()) {
-                                            // Önbellek dolduysa tümünü temizlemek yerine
-                                            // en eski erişilen kaydı at (ani yavaşlama olmasın).
-                                            if (translationCache.size >= MAX_TRANSLATION_CACHE) {
-                                                translationCache.keys.firstOrNull()?.let {
-                                                    translationCache.remove(it)
+                        if (missing.isNotEmpty()) {
+                            val semaphore = Semaphore(TRANSLATION_CONCURRENCY)
+                            coroutineScope {
+                                missing.map { key ->
+                                    async {
+                                        semaphore.withPermit {
+                                            val result = try {
+                                                withTimeout(TRANSLATION_TIMEOUT_MS) {
+                                                    translationManager.translate(key)
                                                 }
+                                            } catch (timeout: TimeoutCancellationException) {
+                                                Log.w(TAG, "Çeviri zaman aşımı: $key")
+                                                null
+                                            } catch (cancellation: CancellationException) {
+                                                throw cancellation
+                                            } catch (exception: Exception) {
+                                                Log.e(TAG, "Çeviri hatası", exception)
+                                                setStatus("Çeviri hatası", isError = true)
+                                                null
                                             }
-                                            translationCache[key] = result
+                                            if (result != null && result.isNotBlank()) {
+                                                // Önbellek dolduysa tümünü temizlemek yerine
+                                                // en eski erişilen kaydı at (ani yavaşlama olmasın).
+                                                if (translationCache.size >= MAX_TRANSLATION_CACHE) {
+                                                    translationCache.keys.firstOrNull()?.let {
+                                                        translationCache.remove(it)
+                                                    }
+                                                }
+                                                translationCache[key] = result
+                                            }
+                                            key to result
                                         }
-                                        key to result
                                     }
+                                }.awaitAll().forEach { (key, result) ->
+                                    resolved[key] = result
                                 }
-                            }.awaitAll().forEach { (key, result) ->
-                                resolved[key] = result
                             }
                         }
+
+                        val translateMs = SystemClock.elapsedRealtime() - translateStart
+                        val totalMs = SystemClock.elapsedRealtime() - frameStart
+                        Log.d(
+                            "PERF",
+                            "Çeviri süresi=${translateMs}ms, " +
+                                "toplam kare süresi=${totalMs}ms"
+                        )
+
+                        entities.map { entity ->
+                            val key = entity.originalText.trim()
+                            val updated = entity.copy(translatedText = resolved[key])
+                            Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
+                            updated
+                        }
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (exception: Exception) {
+                        Log.e(TAG, "Çeviri hattı hatası", exception)
+                        setStatus("Çeviri hatası", isError = true)
+                        null
+                    } finally {
+                        // Hata ve iptal yollarında da Bitmap serbest bırakılır.
+                        bitmap.recycle()
                     }
 
-                    val translated = entities.map { entity ->
-                        val key = entity.originalText.trim()
-                        val updated = entity.copy(translatedText = resolved[key])
-                        Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
-                        updated
-                    }
-
-                    val translateMs = SystemClock.elapsedRealtime() - translateStart
-                    val totalMs = SystemClock.elapsedRealtime() - frameStart
-                    Log.d(
-                        "PERF",
-                        "Çeviri süresi=${translateMs}ms, " +
-                            "toplam kare süresi=${totalMs}ms"
-                    )
-
-                    bitmap.recycle()
                     if (generation != captureGeneration) return@launch
                     finishFrame(translated)
                 }
             },
             onFailure = { exception ->
                 Log.e("OCR", "OCR hatası", exception)
-                bitmap.recycle()
-                finishFrame(null)
+                try {
+                    finishFrame(null)
+                } finally {
+                    bitmap.recycle()
+                }
             }
         )
     }
@@ -1487,6 +1633,7 @@ class ScreenCaptureService : Service() {
         captureGeneration++
         closePendingImage()
         mainHandler.removeCallbacks(settleTimeout)
+        mainHandler.removeCallbacks(processingTimeout)
         settlePreview = null
         processingPreview = null
         preHidePreview = null

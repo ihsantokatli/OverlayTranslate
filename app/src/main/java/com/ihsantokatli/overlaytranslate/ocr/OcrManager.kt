@@ -2,6 +2,7 @@ package com.ihsantokatli.overlaytranslate.ocr
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.util.Log
 import com.google.android.gms.tasks.OnFailureListener
 import com.google.android.gms.tasks.OnSuccessListener
 import com.google.mlkit.vision.common.InputImage
@@ -11,6 +12,7 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.ihsantokatli.overlaytranslate.BuildConfig
 import com.ihsantokatli.overlaytranslate.model.TextEntity
 
 /** Kaynak metnin alfabesine göre kullanılacak OCR recognizer script'i. */
@@ -25,6 +27,10 @@ enum class OcrScript {
 
 /** ML Kit ile Bitmap veya InputImage üzerindeki metinleri ve koordinatlarını tanır. */
 class OcrManager : AutoCloseable {
+
+    companion object {
+        private val WHITESPACE = Regex("\\s+")
+    }
 
     // Kaynak dile göre doğru recognizer'ı seçen fabrika.
     // Daha sonra script değişirse eski recognizer close edilip yenisini açılır.
@@ -91,24 +97,61 @@ class OcrManager : AutoCloseable {
             })
     }
 
-    /** TextEntity.boundingBox Rect'i left/top/right/bottom koordinatlarını taşır. */
-    private fun Text.toTextEntities(): List<TextEntity> = textBlocks.mapNotNull { block ->
-        val text = block.text.trim()
-        val box = block.boundingBox?.let { Rect(it) }
-
-        // Yalnızca noktalama/boşluk içeren bloklar çeviriye ve overlay'e girmesin.
-        val meaningful = text.any { it.isLetterOrDigit() }
-        if (text.isEmpty() || !meaningful || box == null ||
-            box.width() <= 0 || box.height() <= 0
-        ) {
-            null
-        } else {
-            TextEntity(
-                originalText = text,
-                boundingBox = box
-            )
+    /**
+     * Blok yerine satır düzeyinde çalışır: ML Kit sarılmış bir cümleyi bazen
+     * alt alta birden çok satır/blok olarak döndürür (2-3-2-1 gibi). Ardışık
+     * satırlar [OcrLineMerger] ile birleştirilip tek çeviri kutusu üretilir.
+     */
+    private fun Text.toTextEntities(): List<TextEntity> {
+        val lines = mutableListOf<OcrLine>()
+        textBlocks.forEachIndexed { index, block ->
+            val blockLines = block.lines.mapNotNull {
+                toOcrLine(it.text, it.boundingBox, index)
+            }
+            // Bazı scriptlerde satır listesi boş dönebilir; blok kullanılır.
+            if (blockLines.isNotEmpty()) {
+                lines.addAll(blockLines)
+            } else {
+                toOcrLine(block.text, block.boundingBox, index)?.let { lines.add(it) }
+            }
         }
-    }.sortedWith(compareBy<TextEntity> { it.boundingBox!!.top }.thenBy { it.boundingBox!!.left })
+
+        // Ham satırlar yalnızca debug derlemesinde loglanır: birleştirmenin
+        // cihazda doğru çalışıp çalışmadığını logcat ile doğrulamak için.
+        if (BuildConfig.DEBUG) {
+            lines.forEach { line ->
+                Log.d(
+                    "OCR_RAW",
+                    "${line.groupId}: ${line.text} " +
+                        "[${line.left},${line.top},${line.right},${line.bottom}]"
+                )
+            }
+        }
+
+        return OcrLineMerger.merge(lines)
+            .sortedWith(compareBy<OcrLine> { it.top }.thenBy { it.left })
+            .map { line ->
+                TextEntity(
+                    originalText = line.text,
+                    boundingBox = Rect(line.left, line.top, line.right, line.bottom)
+                )
+            }
+    }
+
+    /** Anlamlı metin ve geçerli kutu içeren satırı birleştirilebilir parçaya çevirir. */
+    private fun toOcrLine(text: String, box: Rect?, groupId: Int): OcrLine? {
+        val normalized = text.replace(WHITESPACE, " ").trim()
+        if (normalized.isEmpty() || !normalized.any { it.isLetterOrDigit() }) return null
+        if (box == null || box.width() <= 0 || box.height() <= 0) return null
+        return OcrLine(
+            text = normalized,
+            left = box.left,
+            top = box.top,
+            right = box.right,
+            bottom = box.bottom,
+            groupId = groupId
+        )
+    }
 
     /** Bu yöneticinin kullandığı ML Kit recognizer kaynağını kapatır. */
     override fun close() {
