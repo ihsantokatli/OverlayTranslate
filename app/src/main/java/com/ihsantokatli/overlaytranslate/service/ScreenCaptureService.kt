@@ -1084,51 +1084,26 @@ class ScreenCaptureService : Service() {
         processingPreview = preview
         lastRun = SystemClock.elapsedRealtime()
 
-        // Image->Bitmap dönüşümü ana thread'de 40-70 ms sürüyordu. Dönüşümü
-        // arka plana al; OCR/çeviri sonucunun çizimi yine ana thread'de kalır.
-        scope.launch(Dispatchers.Default) {
-            var converted: Bitmap? = null
-            try {
-                if (generation != captureGeneration) return@launch
-
-                converted = image.toBitmapOrNull()
-                withContext(Dispatchers.Main) {
-                    if (generation != captureGeneration) return@withContext
-                    val bitmap = converted
-                    if (bitmap == null) {
-                        handleBitmapConversionFailure()
-                        return@withContext
-                    }
-                    // Bitmap sahipliği processFrame'e geçti; finally'de
-                    // recycle edilmesin diye yerel değişkeni temizle.
-                    converted = null
-                    processFrame(bitmap, preview, generation)
-                }
-            } finally {
-                converted?.recycle()
-                image.close()
+        val bitmap = image.toBitmapOrNull() ?: run {
+            Log.w(TAG, "Temiz kare Bitmap'e çevrilemedi")
+            mainHandler.removeCallbacks(processingTimeout)
+            processingGeneration = null
+            processingPreview = null
+            pendingPreview = null
+            closePendingImage()
+            // Ekran yazısız kalmasın: mevcut kutular geçici olarak geri gösterilir.
+            // lastPreview sıfırlandığı için bir sonraki kare yeni çeviriyi dener.
+            if (::overlayManager.isInitialized) {
+                overlayManager.setVisible(true)
             }
+            hideStartedAtNanos = 0L
+            lastPreview = null
+            lastRun = 0L
+            captureState = CaptureState.IDLE
+            isProcessing = false
+            return
         }
-    }
-
-    /** Bitmap üretilemediğinde hattı serbest bırakır ve ekranı geri getirir. */
-    private fun handleBitmapConversionFailure() {
-        Log.w(TAG, "Temiz kare Bitmap'e çevrilemedi")
-        mainHandler.removeCallbacks(processingTimeout)
-        processingGeneration = null
-        processingPreview = null
-        pendingPreview = null
-        closePendingImage()
-        // Ekran yazısız kalmasın: mevcut kutular geçici olarak geri gösterilir.
-        // lastPreview sıfırlandığı için bir sonraki kare yeni çeviriyi dener.
-        if (::overlayManager.isInitialized) {
-            overlayManager.setVisible(true)
-        }
-        hideStartedAtNanos = 0L
-        lastPreview = null
-        lastRun = 0L
-        captureState = CaptureState.IDLE
-        isProcessing = false
+        processFrame(bitmap, preview, generation)
     }
 
     private fun processFrame(bitmap: Bitmap, preview: ByteArray, generation: Long) {
@@ -1456,8 +1431,7 @@ class ScreenCaptureService : Service() {
             Log.e(TAG, "Kare Bitmap'e çevrilemedi", e)
             null
         } finally {
-            // Image'ın kapatılması çağıran [startProcessing] sorumluluğunda;
-            // dönüşüm iptal edilirse orada da close() garanti edilir.
+            close()
             Log.d(
                 "PERF",
                 "Image->Bitmap dönüşüm süresi=${SystemClock.elapsedRealtime() - convertStart}ms"
