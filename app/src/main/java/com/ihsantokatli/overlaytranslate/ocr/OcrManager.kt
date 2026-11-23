@@ -26,6 +26,10 @@ enum class OcrScript {
 /** ML Kit ile Bitmap veya InputImage üzerindeki metinleri ve koordinatlarını tanır. */
 class OcrManager : AutoCloseable {
 
+    companion object {
+        private val WHITESPACE = Regex("\\s+")
+    }
+
     // Kaynak dile göre doğru recognizer'ı seçen fabrika.
     // Daha sonra script değişirse eski recognizer close edilip yenisini açılır.
     // Not: Latin'in DEFAULT_OPTIONS sabiti var; Kore/Japonca seçenekleri için
@@ -91,24 +95,37 @@ class OcrManager : AutoCloseable {
             })
     }
 
-    /** TextEntity.boundingBox Rect'i left/top/right/bottom koordinatlarını taşır. */
-    private fun Text.toTextEntities(): List<TextEntity> = textBlocks.mapNotNull { block ->
-        val text = block.text.trim()
-        val box = block.boundingBox?.let { Rect(it) }
-
-        // Yalnızca noktalama/boşluk içeren bloklar çeviriye ve overlay'e girmesin.
-        val meaningful = text.any { it.isLetterOrDigit() }
-        if (text.isEmpty() || !meaningful || box == null ||
-            box.width() <= 0 || box.height() <= 0
-        ) {
-            null
-        } else {
-            TextEntity(
-                originalText = text,
-                boundingBox = box
+    /**
+     * Blok yerine satır düzeyinde çalışır: ML Kit sarılmış bir cümleyi bazen
+     * alt alta birden çok satır/blok olarak döndürür (2-3-2-1 gibi). Ardışık
+     * satırlar [OcrLineMerger] ile birleştirilip tek çeviri kutusu üretilir.
+     */
+    private fun Text.toTextEntities(): List<TextEntity> {
+        val lines = textBlocks.flatMap { block ->
+            val blockLines = block.lines.mapNotNull { toOcrLine(it.text, it.boundingBox) }
+            // Bazı scriptlerde satır listesi boş dönebilir; blok kullanılır.
+            if (blockLines.isNotEmpty()) blockLines else listOfNotNull(
+                toOcrLine(block.text, block.boundingBox)
             )
         }
-    }.sortedWith(compareBy<TextEntity> { it.boundingBox!!.top }.thenBy { it.boundingBox!!.left })
+
+        return OcrLineMerger.merge(lines)
+            .sortedWith(compareBy<OcrLine> { it.top }.thenBy { it.left })
+            .map { line ->
+                TextEntity(
+                    originalText = line.text,
+                    boundingBox = Rect(line.left, line.top, line.right, line.bottom)
+                )
+            }
+    }
+
+    /** Anlamlı metin ve geçerli kutu içeren satırı birleştirilebilir parçaya çevirir. */
+    private fun toOcrLine(text: String, box: Rect?): OcrLine? {
+        val normalized = text.replace(WHITESPACE, " ").trim()
+        if (normalized.isEmpty() || !normalized.any { it.isLetterOrDigit() }) return null
+        if (box == null || box.width() <= 0 || box.height() <= 0) return null
+        return OcrLine(normalized, box.left, box.top, box.right, box.bottom)
+    }
 
     /** Bu yöneticinin kullandığı ML Kit recognizer kaynağını kapatır. */
     override fun close() {
