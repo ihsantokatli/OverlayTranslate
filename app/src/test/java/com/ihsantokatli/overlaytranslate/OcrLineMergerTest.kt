@@ -137,6 +137,45 @@ class OcrLineMergerTest {
     }
 
     @Test
+    fun ayniSatirdakiAyriKelimelerBirlesir() {
+        val merged = OcrLineMerger.merge(
+            listOf(
+                OcrLine("REPLENISH", 75, 70, 140, 85, groupId = 3),
+                OcrLine("MY", 145, 70, 170, 85, groupId = 3),
+                OcrLine("POWER", 175, 70, 220, 85, groupId = 3)
+            )
+        )
+
+        assertEquals(1, merged.size)
+        assertEquals("REPLENISH MY POWER", merged[0].text)
+    }
+
+    @Test
+    fun webtoonIkiBalonAyriParagraflarOlur() {
+        val merged = OcrLineMerger.merge(
+            listOf(
+                OcrLine("I'LL", 100, 50, 130, 63, groupId = 1),
+                OcrLine("NEED", 135, 50, 170, 63, groupId = 1),
+                OcrLine("TO", 175, 50, 195, 63, groupId = 1),
+                OcrLine("REPLENISH", 75, 70, 140, 83, groupId = 1),
+                OcrLine("MY", 145, 70, 170, 83, groupId = 1),
+                OcrLine("POWER", 175, 70, 220, 83, groupId = 1),
+                OcrLine("FOR", 100, 90, 130, 103, groupId = 1),
+                OcrLine("SOME", 135, 90, 170, 103, groupId = 1),
+                OcrLine("TIME", 175, 90, 210, 103, groupId = 1),
+                OcrLine("NOW.", 215, 90, 250, 103, groupId = 1),
+                OcrLine("...I'M", 165, 275, 205, 288, groupId = 2),
+                OcrLine("VERY", 210, 275, 245, 288, groupId = 2),
+                OcrLine("SORRY.", 180, 295, 230, 308, groupId = 2)
+            )
+        )
+
+        assertEquals(2, merged.size)
+        assertEquals("I'LL NEED TO REPLENISH MY POWER FOR SOME TIME NOW.", merged[0].text)
+        assertEquals("...I'M VERY SORRY.", merged[1].text)
+    }
+
+    @Test
     fun tekSatirDegismedenDoner() {
         val merged = OcrLineMerger.merge(
             listOf(line("  tek   satır  ", 10, 20, 200, 50))

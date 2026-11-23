@@ -1,8 +1,8 @@
 package com.ihsantokatli.overlaytranslate.ocr
 
 /**
- * OCR'ın tek satır gibi algıladığı metin parçası. Android sınıflarına
- * bağımlı değildir; birleştirme kuralları JVM testlerinde doğrulanabilir.
+ * OCR'ın parçalara ayırdığı metinleri birleştirir. Android sınıflarına
+ * bağımlı değildir; kurallar JVM testlerinde doğrulanabilir.
  */
 data class OcrLine(
     val text: String,
@@ -19,20 +19,18 @@ data class OcrLine(
 }
 
 /**
- * Alt alta gelen OCR satırlarını aynı cümleye aitse tek kutuda birleştirir.
+ * Webtoon konuşma balonlarındaki metinleri tek paragraf hâline getirir.
  *
- * ML Kit bazen sarılmış bir cümleyi 2-3-2-1 gibi ayrı satır/blok olarak
- * döndürür. Bu durumda her satır ayrı çevrilip ayrı kutuya çizilir ve cümle
- * bölünmüş görünür. Birleştirme şu ölçütleri kullanır:
- * - dikey aralık satır yüksekliğine göre makul olmalı,
- * - yatay örtüşme olmalı (yan yana sütunlar birleşmez),
- * - satır yükseklikleri benzer olmalı,
- * - madde işareti ayrı maddeyi gösterir.
+ * ML Kit stilize fontlarda bir cümleyi şu şekillerde bölebiliyor:
+ * - aynı görsel satırı birden çok parça (kelime/kelime grubu) olarak verir,
+ * - sarılmış cümleyi alt alta ayrı satırlar olarak verir.
  *
- * Aynı ML Kit bloğundan (çoğunlukla aynı konuşma balonu/paragrafı) gelen
- * satırlarda aralık ve örtüşme kuralları esnetilir; cümle sonu olsa bile
- * satırlar tek paragraf olarak birleştirilir. Webtoon gibi büyük fontlu ve
- * satır aralığı geniş metinlerde asıl amaç budur.
+ * Birleştirme iki yönde çalışır:
+ * 1. **Yatay:** aynı satırda, aralarında küçük boşluk olan parçalar birleşir.
+ * 2. **Dikey:** alt alta gelen, yatay örtüşen satırlar birleşir.
+ *
+ * İki ayrı konuşma balonu arasındaki boşluk satır yüksekliğinin çok
+ * üstünde olduğu için birleştirilmez.
  */
 object OcrLineMerger {
 
@@ -53,9 +51,7 @@ object OcrLineMerger {
             var best: Group? = null
             var bestScore = Float.MAX_VALUE
             for (group in groups) {
-                if (!canMerge(group.last, normalized)) continue
-                val score = (normalized.top - group.last.bottom).toFloat() /
-                    maxOf(1, group.last.height)
+                val score = matchScore(group, normalized) ?: continue
                 if (score < bestScore) {
                     best = group
                     bestScore = score
@@ -72,47 +68,58 @@ object OcrLineMerger {
         return groups.map { it.toOcrLine() }
     }
 
-    private fun canMerge(above: OcrLine, below: OcrLine): Boolean {
-        val maxHeight = maxOf(above.height, below.height, 1)
-        val gap = below.top - above.bottom
-        val sameGroup = above.groupId >= 0 && above.groupId == below.groupId
+    /**
+     * [line] bu gruba eklenirse birleşme kalitesini döndürür; düşük değer
+     * daha iyi eşleşme demektir. `null` birleştirilemeyeceği anlamına gelir.
+     */
+    private fun matchScore(group: Group, line: OcrLine): Float? {
+        val last = group.last
+        val height = maxOf(last.height, line.height, 1)
 
-        // Aynı balon/paragraf içinde satır aralığı daha geniş olabilir.
-        // Blok ayrı olsa bile webtoon'da büyük font nedeniyle aralık 2 satır
-        // yüksekliğine kadar çıkabiliyor.
-        val maxGapFactor = if (sameGroup) 3.0f else 2.2f
-        val minOverlap = if (sameGroup) 0.15f else 0.30f
-        if (gap < -(maxHeight / 2) || gap > maxHeight * maxGapFactor) return false
-
-        val minHeight = minOf(above.height, below.height)
-        if (minHeight.toFloat() / maxHeight < 0.5f) return false
-
-        // Yan yana sütunların birleşmemesi için yatay örtüşme gerekir.
-        val overlap = minOf(above.right, below.right) - maxOf(above.left, below.left)
-        val minWidth = minOf(above.width, below.width)
-        if (minWidth <= 0 || overlap.toFloat() / minWidth < minOverlap) return false
-
-        val next = below.text.firstOrNull() ?: return false
-        // Madde işaretiyle başlayan satır ayrı maddedir.
-        if (next in BULLET_PREFIX) return false
-
-        // Farklı bloklarda ve belirgin boşluk varsa yeni cümle sayılır.
-        // Aynı blokta cümle sonu olsa bile paragrafı bölmeyiz.
-        if (!sameGroup) {
-            val previous = above.text.lastOrNull() ?: return false
-            if (previous in SENTENCE_END && next.isUpperCase() &&
-                gap > maxHeight * 0.8f
-            ) {
-                return false
+        // 1) Aynı görsel satırda yan yana kelimeler.
+        // Son eklenen parça o satırın sağındaki kelimedir.
+        val horizontalGap = line.left - last.right
+        if (horizontalGap >= -(height / 2) && horizontalGap <= height * 0.8f) {
+            val overlapY = minOf(last.bottom, line.bottom) - maxOf(last.top, line.top)
+            val minHeight = minOf(last.height, line.height)
+            if (minHeight > 0 && overlapY.toFloat() / minHeight >= 0.6f) {
+                // Yatay eşleşme her zaman dikey eşleşmeden önce gelir.
+                return maxOf(0, horizontalGap).toFloat() / height
             }
         }
 
-        return true
+        // 2) Alt satır: son parçanın hemen altında ve yatay örtüşen.
+        val gap = line.top - last.bottom
+        if (gap < -(height / 2) || gap > height * 2.0f) return null
+
+        val overlapX = minOf(group.right, line.right) - maxOf(group.left, line.left)
+        val minWidth = minOf(group.width, line.width)
+        if (minWidth <= 0 || overlapX.toFloat() / minWidth < 0.3f) return null
+
+        val minHeight = minOf(last.height, line.height)
+        if (minHeight.toFloat() / height < 0.5f) return null
+
+        val next = line.text.firstOrNull() ?: return null
+        // Madde işaretiyle başlayan satır ayrı maddedir.
+        if (next in BULLET_PREFIX) return null
+
+        // Farklı bloklarda ve belirgin boşluk varsa yeni cümle sayılır.
+        // Aynı blokta cümle sonu olsa bile paragrafı bölmeyiz.
+        if (!group.sameGroup && last.text.lastOrNull() in SENTENCE_END &&
+            next.isUpperCase() && gap > height * 0.8f
+        ) {
+            return null
+        }
+
+        return 1f + gap.toFloat() / height
     }
 
     private class Group(first: OcrLine) {
         private val parts = mutableListOf(first)
         var last: OcrLine = first
+            private set
+
+        var groupId: Int = first.groupId
             private set
 
         var left = first.left
@@ -124,9 +131,15 @@ object OcrLineMerger {
         var bottom = first.bottom
             private set
 
+        // Grup içindeki tüm satırlar aynı ML Kit bloğundan geldiyse true.
+        val sameGroup: Boolean get() = groupId >= 0
+        val width: Int get() = right - left
+        val height: Int get() = bottom - top
+
         fun add(line: OcrLine) {
             parts.add(line)
             last = line
+            if (groupId != line.groupId) groupId = -1
             left = minOf(left, line.left)
             top = minOf(top, line.top)
             right = maxOf(right, line.right)
@@ -138,7 +151,8 @@ object OcrLineMerger {
             left = left,
             top = top,
             right = right,
-            bottom = bottom
+            bottom = bottom,
+            groupId = groupId
         )
     }
 }
