@@ -37,6 +37,7 @@ import com.ihsantokatli.overlaytranslate.overlay.FloatingBubbleManager
 import com.ihsantokatli.overlaytranslate.overlay.OverlayManager
 import com.ihsantokatli.overlaytranslate.overlay.OverlayStyle
 import com.ihsantokatli.overlaytranslate.translation.TranslationManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -195,6 +196,11 @@ class ScreenCaptureService : Service() {
 
     @Volatile
     private var paused = false
+
+    // Çeviri modeli hazır olmadan yakalama başlatılmaz; ilk karenin
+    // çevirisi model indirmesiyle yarışmasın.
+    @Volatile
+    private var modelReady = false
 
     @Volatile
     private var isProcessing = false
@@ -426,21 +432,14 @@ class ScreenCaptureService : Service() {
         translationManager = TranslationManager(sourceLang, targetLang)
 
         setStatus("Çeviri modeli indiriliyor...")
-        scope.launch {
-            runCatching { translationManager.downloadModelIfNeeded() }
-                .onSuccess { setStatus("Hazır") }
-                .onFailure { e ->
-                    Log.e(TAG, "Çeviri modeli indirilemedi", e)
-                    setStatus("Model indirilemedi", isError = true)
-                }
-        }
+        updateNotification("Çeviri modeli indiriliyor...")
 
         _isRunning.value = true
         _isPaused.value = false
         paused = false
         floatingBubble?.setRunning(true)
 
-        startScreenCapture()
+        startCaptureWhenModelReady()
 
         return START_NOT_STICKY
     }
@@ -504,6 +503,31 @@ class ScreenCaptureService : Service() {
     private fun resumeCapture() {
         if (!paused) return
 
+        // Model indirmesi sürerken veya indirme bitmiş ama yakalama henüz
+        // başlamamışken "Devam Et"e basılabilir. VirtualDisplay yoksa normal
+        // devam yolu uygulanamaz; model hazırsa yakalamayı burada başlat.
+        if (virtualDisplay == null) {
+            if (mediaProjection == null) {
+                openAppForRestart()
+                setStatus("Devam etmek için uygulamayı açın", isError = true)
+                return
+            }
+
+            paused = false
+            _isPaused.value = false
+            _isRunning.value = true
+            floatingBubble?.setRunning(true)
+            if (modelReady) {
+                setStatus("Hazır")
+                updateNotification("Ekrandaki metinler çevriliyor")
+                startScreenCapture()
+            } else {
+                setStatus("Çeviri modeli indiriliyor...")
+                updateNotification("Çeviri modeli indiriliyor...")
+            }
+            return
+        }
+
         val display = virtualDisplay
         val size = pendingCaptureSize ?: getCurrentDisplaySize()
         if (display == null || mediaProjection == null || size == null) {
@@ -523,7 +547,7 @@ class ScreenCaptureService : Service() {
         Log.i(
             TAG,
             "Devam hazırlanıyor: ${size.width}x${size.height}, " +
-                "display=${display != null}, projection=${mediaProjection != null}"
+                "projection=${mediaProjection != null}"
         )
 
         // İlk kare "değişti" sayılıp hemen işlensin diye kare durumu sıfırlanır.
@@ -671,6 +695,43 @@ class ScreenCaptureService : Service() {
             getSystemService(NotificationManager::class.java)
                 .notify(NOTIFICATION_ID, createNotification(text))
         }.onFailure { Log.w(TAG, "Bildirim güncellenemedi", it) }
+    }
+
+    /**
+     * Çeviri modeli hazır olduktan sonra yakalamayı başlatır. Model
+     * indirilirken yakalama açılırsa ilk kare çevrilemez; bu yüzden sıra
+     * garanti edilir. İndirme sürerken kullanıcı duraklattıysa yakalama
+     * başlatılmaz, "Devam Et" beklenir.
+     */
+    private fun startCaptureWhenModelReady() {
+        scope.launch {
+            val ready = try {
+                translationManager.downloadModelIfNeeded()
+                true
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (exception: Exception) {
+                Log.e(TAG, "Çeviri modeli indirilemedi", exception)
+                false
+            }
+
+            modelReady = ready
+            if (!ready) {
+                setStatus(
+                    "Model indirilemedi. İnterneti kontrol edip yeniden deneyin.",
+                    isError = true
+                )
+                updateNotification("Çeviri modeli indirilemedi")
+                stopSelf()
+                return@launch
+            }
+
+            if (paused) return@launch
+
+            setStatus("Hazır")
+            updateNotification("Ekrandaki metinler çevriliyor")
+            startScreenCapture()
+        }
     }
 
     private fun startScreenCapture() {
