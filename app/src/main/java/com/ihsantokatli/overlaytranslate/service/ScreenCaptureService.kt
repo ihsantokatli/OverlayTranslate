@@ -81,6 +81,8 @@ class ScreenCaptureService : Service() {
         private const val PROCESSING_TIMEOUT_MS = 20_000L
         // Tek bir çeviri isteği bu süreyi aşarsa atlanır; awaitAll takılmaz.
         private const val TRANSLATION_TIMEOUT_MS = 5_000L
+        // OCR başarısızsa bir sonraki denemeden önce beklenecek süre.
+        private const val OCR_RETRY_DELAY_MS = 1_000L
         private const val HISTORY_PERSIST_DEBOUNCE_MS = 1000L
 
         private const val PREVIEW_WIDTH = 64
@@ -1087,10 +1089,18 @@ class ScreenCaptureService : Service() {
             mainHandler.removeCallbacks(processingTimeout)
             processingGeneration = null
             processingPreview = null
-            // Eski çeviriler yeni içerikle hizasız; gizli bırak ve yeniden dene.
+            pendingPreview = null
+            closePendingImage()
+            // Ekran yazısız kalmasın: mevcut kutular geçici olarak geri gösterilir.
+            // lastPreview sıfırlandığı için bir sonraki kare yeni çeviriyi dener.
+            if (::overlayManager.isInitialized) {
+                overlayManager.setVisible(true)
+            }
+            hideStartedAtNanos = 0L
+            lastPreview = null
+            lastRun = 0L
             captureState = CaptureState.IDLE
             isProcessing = false
-            lastRun = 0L
             return
         }
         processFrame(bitmap, preview, generation)
@@ -1169,7 +1179,14 @@ class ScreenCaptureService : Service() {
                 // Yanlış yazı göstermek yerine gizli bırak.
                 overlayRects = emptyList()
             }
-            lastPreview = preview
+            // OCR hatasında son kare sıfırlanmazsa statik ekranda değişim
+            // algılanmaz ve overlay sonsuza kadar gizli kalır. Son kare
+            // sıfırlanıp kısa bir bekleme ile yeniden deneme sağlanır.
+            val ocrFailed = redraw == null
+            lastPreview = if (ocrFailed) null else preview
+            if (ocrFailed) {
+                lastRun = SystemClock.elapsedRealtime() + OCR_RETRY_DELAY_MS
+            }
             unchangedFrameCount = 0
             captureState = CaptureState.IDLE
             isProcessing = false
