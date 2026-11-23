@@ -30,6 +30,7 @@ import android.view.Display
 import android.view.Surface
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.ihsantokatli.overlaytranslate.MainActivity
+import com.ihsantokatli.overlaytranslate.R
 import com.ihsantokatli.overlaytranslate.model.TextEntity
 import com.ihsantokatli.overlaytranslate.model.TranslationHistoryItem
 import com.ihsantokatli.overlaytranslate.ocr.OcrManager
@@ -722,7 +723,7 @@ class ScreenCaptureService : Service() {
         text: String = "Ekrandaki metinler çevriliyor"
     ): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setSmallIcon(R.drawable.ic_stat_translate)
             .setContentTitle("Ekran çevirisi etkin")
             .setContentText(text)
             .setOngoing(true)
