@@ -57,11 +57,12 @@ private const val KEY_BG_COLOR = "overlayBgColor"
 enum class DashboardScreen { TRANSLATE, HISTORY, SETTINGS }
 
 @Composable
-fun TranslatorDashboard() {
+fun TranslatorDashboard(initialScreen: DashboardScreen = DashboardScreen.TRANSLATE) {
     val context = LocalContext.current
 
     // Mevcut İzin ve Servis State'leri (Değiştirilmedi)
     val isRunning by ScreenCaptureService.isRunning.collectAsState()
+    val isPaused by ScreenCaptureService.isPaused.collectAsState()
     val statusMessage by ScreenCaptureService.statusMessage.collectAsState()
 
     val prefs = remember {
@@ -150,12 +151,27 @@ fun TranslatorDashboard() {
     }
     // ---------------------------------------
 
+    /** Çalışan servise duraklat / devam et / durdur komutu gönderir. */
+    fun sendServiceAction(action: String) {
+        context.startService(
+            Intent(context, ScreenCaptureService::class.java).setAction(action)
+        )
+    }
+
     // YENİ EKLENEN UI STATE'LERİ (Geçmiş ve Ayarlar İçin)
-    var currentScreen by remember { mutableStateOf(DashboardScreen.TRANSLATE) }
+    var currentScreen by remember { mutableStateOf(initialScreen) }
+    // Baloncuk "Ayarlar" kısayolu Activity'yi zaten açıkken yönlendirebilir.
+    LaunchedEffect(initialScreen) {
+        currentScreen = initialScreen
+    }
 
     // Geçmiş verisi servis tarafından üretilir ve StateFlow ile buraya akar.
     // Uygulama açılırken diskteki kayıtlar bir kez yüklenir.
-    remember { ScreenCaptureService.loadHistoryIfNeeded(context) }
+    // Yan etki olduğu için remember değil LaunchedEffect kullanılır; servis
+    // tarafında da tekrar yüklemeyi engelleyen bir bayrak var.
+    LaunchedEffect(Unit) {
+        ScreenCaptureService.loadHistoryIfNeeded(context)
+    }
     val historyItems by ScreenCaptureService.history.collectAsState()
 
     Scaffold(
@@ -213,7 +229,7 @@ fun TranslatorDashboard() {
                                 Text(text = "Kaynak Dil", modifier = Modifier.padding(bottom = 8.dp))
                                 Box {
                                     Button(
-                                        enabled = !isRunning,
+                                        enabled = !isRunning && !isPaused,
                                         onClick = { sourceExpanded = true }
                                     ) { Text(text = sourceLanguage) }
                                     DropdownMenu(
@@ -244,7 +260,7 @@ fun TranslatorDashboard() {
                                 Text(text = "Hedef Dil", modifier = Modifier.padding(bottom = 8.dp))
                                 Box {
                                     Button(
-                                        enabled = !isRunning,
+                                        enabled = !isRunning && !isPaused,
                                         onClick = { targetExpanded = true }
                                     ) { Text(text = targetLanguage) }
                                     DropdownMenu(
@@ -279,10 +295,10 @@ fun TranslatorDashboard() {
                         Button(
                             enabled = sourceLanguage != targetLanguage,
                             onClick = {
-                                if (!isRunning) {
-                                    startCapture()
-                                } else {
-                                    context.stopService(Intent(context, ScreenCaptureService::class.java))
+                                when {
+                                    isRunning -> sendServiceAction(ScreenCaptureService.ACTION_PAUSE)
+                                    isPaused -> sendServiceAction(ScreenCaptureService.ACTION_RESUME)
+                                    else -> startCapture()
                                 }
                             },
                             modifier = Modifier.fillMaxWidth().height(60.dp),
@@ -290,7 +306,14 @@ fun TranslatorDashboard() {
                                 containerColor = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                             )
                         ) {
-                            Text(text = if (isRunning) "Çeviriyi Durdur" else "Çeviriyi Başlat", fontSize = 18.sp)
+                            Text(
+                                text = when {
+                                    isRunning -> "Çeviriyi Durdur"
+                                    isPaused -> "Devam Et"
+                                    else -> "Çeviriyi Başlat"
+                                },
+                                fontSize = 18.sp
+                            )
                         }
 
                         statusMessage?.let { message ->

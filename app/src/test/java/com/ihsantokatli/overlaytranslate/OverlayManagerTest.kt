@@ -125,6 +125,54 @@ class OverlayManagerTest {
     }
 
     @Test
+    fun testOverlayBoundsDynamicNotchAndStatusBarOffset() {
+        val screenW = 1080
+        val screenH = 2400
+        val box = Rect(150, 300, 400, 350) // top=300, w=250, h=50
+        val statusBarHeight = 72
+        val notchLeft = 40
+
+        // Durum çubuğu veya çentik ofseti verildiğinde koordinatların dinamik telafisi:
+        val bounds = OverlayBoundsCalculator.calculateBounds(
+            box = box,
+            measuredWidth = 250,
+            measuredHeight = 50,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            offsetX = notchLeft,
+            offsetY = statusBarHeight
+        )
+
+        // 150 - 40 = 110
+        assertEquals(110, bounds.x)
+        // 300 - 72 = 228
+        assertEquals(228, bounds.y)
+        assertEquals(250, bounds.width)
+        assertEquals(50, bounds.height)
+    }
+
+    @Test
+    fun testOverlayBoundsImmersiveModeZeroOffset() {
+        val screenW = 1080
+        val screenH = 2400
+        // Tam ekran oyun modunda durum çubuğu gizlidir, ofset 0'dır
+        val box = Rect(200, 500, 400, 550)
+
+        val bounds = OverlayBoundsCalculator.calculateBounds(
+            box = box,
+            measuredWidth = 200,
+            measuredHeight = 50,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            offsetX = 0,
+            offsetY = 0
+        )
+
+        assertEquals(200, bounds.x)
+        assertEquals(500, bounds.y)
+    }
+
+    @Test
     fun testOverlayStyleDefaultsAndEffectiveValues() {
         val style = OverlayStyle()
         assertEquals(1.0f, style.fontScale, 0.001f)

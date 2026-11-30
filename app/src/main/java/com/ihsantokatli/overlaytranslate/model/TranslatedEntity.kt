@@ -50,3 +50,4 @@ fun TranslatedEntity.toTextEntity(): TextEntity =
         translatedText = this.translatedText,
         boundingBox = this.boundingBox
     )
+
