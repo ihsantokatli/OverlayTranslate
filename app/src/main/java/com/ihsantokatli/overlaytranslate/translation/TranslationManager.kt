@@ -2,34 +2,45 @@ package com.ihsantokatli.overlaytranslate.translation
 
 import android.util.LruCache
 import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import com.ihsantokatli.overlaytranslate.model.TextEntity
 import com.ihsantokatli.overlaytranslate.model.TranslatedEntity
+import com.ihsantokatli.overlaytranslate.model.toTranslatedEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
  * On-Device (Cihaz İçi) Çeviri Motoru Yönetici Sınıfı.
  *
- * Google ML Kit Translate kütüphanesini kullanır:
- * - En fazla 500 kayıt tutan bir LRU (Least Recently Used) önbellek barındırır.
- * - Aynı metin için eşzamanlı gelen çeviri isteklerini tek bir ML Kit çağrısında birleştirir (In-flight deduplication / Single-flight).
- * - Başarısız çeviriler önbelleğe yazılmaz; sonraki çağrıların tekrar deneyebilmesi için bekleme listesinden çıkarılır.
- * - OCR modülünden gelen Flow<List<TextEntity>> akışını dinler; UI thread'i bloklamadan (Dispatchers.Default/IO)
- *   asenkron olarak çevirir ve orijinal koordinatları koruyarak Flow<List<TranslatedEntity>> olarak Overlay modülüne sunar.
+ * Bilal Tekin - Görev 3 Kapsamında Geliştirilen Yetenekler:
+ * - Çeviri Hata Dayanıklılığı: Seçili dil paketi cihazda yoksa veya indirme esnasında ağ koparsa
+ *   uygulamanın çökmesini önler, anlamlı StateFlow (TranslationState) ile arayüzü bilgilendirir.
+ * - Model Depolama Yönetimi: Kullanılmayan eski çevrimdışı dil modellerini silerek (deleteDownloadedModel / clearUnusedModels)
+ *   cihazda depolama alanı açar.
+ * - Zaman Aşımı ve Sahne Geçiş Koruması: Yoğun sahne geçişlerinde paralel çevirilerin ve LRU Cache'in
+ *   belleği zorlamaması için withTimeoutOrNull ve cancelOngoingTranslations mekanizmalarıyla kontrollü çalışır.
+ * - Kesintisiz Flow<List<TranslatedEntity>> Akışı: Hata durumunda dahi akış kopmaz; orijinal metinler
+ *   korunarak kullanıcıya kesintisiz aktarılır.
  */
 class TranslationManager(
     private var sourceLanguage: String = TranslateLanguage.ENGLISH,
@@ -42,6 +53,11 @@ class TranslationManager(
          * Kapasite dolduğunda en eski (en az kullanılan) kayıtlar otomatik olarak çıkarılır.
          */
         const val MAX_CACHE_SIZE = 500
+
+        /**
+         * Yoğun sahne geçişlerinde veya tekil çevirilerde varsayılan zaman aşımı süresi (milisaniye).
+         */
+        const val DEFAULT_TRANSLATION_TIMEOUT_MS = 2500L
     }
 
     /**
@@ -51,6 +67,20 @@ class TranslationManager(
         val onSuccess: (String) -> Unit,
         val onError: (Exception) -> Unit
     )
+
+    // Testlerde ve özel senaryolarda bağımlılık enjeksiyonu ve mocklama için sağlayıcılar
+    internal var modelManagerProvider: () -> RemoteModelManager = { RemoteModelManager.getInstance() }
+    internal var translatorFactory: (String, String) -> Translator = { source, target ->
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(source)
+            .setTargetLanguage(target)
+            .build()
+        Translation.getClient(options)
+    }
+
+    // Arayüze anlamlı durum ve hata akışı sağlayan StateFlow
+    private val _state = MutableStateFlow<TranslationState>(TranslationState.Idle)
+    val state: StateFlow<TranslationState> = _state.asStateFlow()
 
     // En fazla 500 kayıt tutan LRU önbellek
     private val translationCache = LruCache<String, String>(MAX_CACHE_SIZE)
@@ -68,18 +98,7 @@ class TranslationManager(
     private var isClosed = false
 
     init {
-        translator = createTranslator(sourceLanguage, targetLanguage)
-    }
-
-    /**
-     * Kaynak ve hedef dile göre Translator örneği oluşturur.
-     */
-    private fun createTranslator(source: String, target: String): Translator {
-        val options = TranslatorOptions.Builder()
-            .setSourceLanguage(source)
-            .setTargetLanguage(target)
-            .build()
-        return Translation.getClient(options)
+        translator = translatorFactory(sourceLanguage, targetLanguage)
     }
 
     /**
@@ -93,7 +112,7 @@ class TranslationManager(
                 translator.close()
                 sourceLanguage = newSource
                 targetLanguage = newTarget
-                translator = createTranslator(newSource, newTarget)
+                translator = translatorFactory(newSource, newTarget)
                 translationCache.evictAll()
                 waitersToCancel = inFlightRequests.values.flatten()
                 inFlightRequests.clear()
@@ -104,6 +123,88 @@ class TranslationManager(
                     waiter.onError(cancelException)
                 } catch (_: Throwable) {}
             }
+            _state.value = TranslationState.Idle
+        }
+    }
+
+    /**
+     * Mevcut kaynak dil kodunu döner.
+     */
+    fun getSourceLanguage(): String = synchronized(lock) { sourceLanguage }
+
+    /**
+     * Mevcut hedef dil kodunu döner.
+     */
+    fun getTargetLanguage(): String = synchronized(lock) { targetLanguage }
+
+    // =========================================================================
+    // 1. MODEL YÖNETİMİ & HATA DAYANIKLILIĞI (MODEL STORAGE & ERROR RESILIENCE)
+    // =========================================================================
+
+    /**
+     * Belirli bir dil paketinin cihazda indirilmiş olup olmadığını kontrol eder.
+     *
+     * @param languageCode Kontrol edilecek dil kodu (Örn: TranslateLanguage.TURKISH)
+     * @return Model indirilmişse true, aksi halde false
+     */
+    suspend fun isModelDownloaded(languageCode: String): Boolean =
+        suspendCancellableCoroutine { continuation ->
+            try {
+                val model = TranslateRemoteModel.Builder(languageCode).build()
+                val activeModelManager = modelManagerProvider()
+                activeModelManager.isModelDownloaded(model)
+                    .addOnSuccessListener { isDownloaded ->
+                        if (continuation.isActive) continuation.resume(isDownloaded)
+                    }
+                    .addOnFailureListener { _ ->
+                        if (continuation.isActive) continuation.resume(false)
+                    }
+            } catch (e: Exception) {
+                if (continuation.isActive) continuation.resume(false)
+            }
+        }
+
+    /**
+     * Hem kaynak hem hedef dil modellerinin cihazda mevcut olup olmadığını denetler.
+     */
+    suspend fun areModelsDownloaded(): Boolean {
+        val src = isModelDownloaded(sourceLanguage)
+        val tgt = isModelDownloaded(targetLanguage)
+        return src && tgt
+    }
+
+    /**
+     * Dil modellerinin varlığını kontrol eder; eksik olanları ağdan indirir.
+     * Ağ kesintisi veya hata durumunda uygulamanın çökmesini engeller ve StateFlow'a
+     * anlamlı hata yayınlar.
+     *
+     * @param requireWifi Sadece Wi-Fi ile mi indirilsin?
+     * @return Başarılı ise Result.success(true), aksi halde Result.failure(exception)
+     */
+    suspend fun ensureModelsAvailable(requireWifi: Boolean = false): Result<Boolean> {
+        try {
+            _state.value = TranslationState.CheckingModel(targetLanguage)
+            val targetDownloaded = isModelDownloaded(targetLanguage)
+            val sourceDownloaded = isModelDownloaded(sourceLanguage)
+
+            if (!targetDownloaded || !sourceDownloaded) {
+                val missingLang = if (!targetDownloaded) targetLanguage else sourceLanguage
+                _state.value = TranslationState.DownloadingModel(
+                    missingLang,
+                    "Dil modeli indiriliyor ($missingLang)..."
+                )
+                downloadModelIfNeeded(requireWifi)
+            }
+            _state.value = TranslationState.Ready(sourceLanguage, targetLanguage)
+            return Result.success(true)
+        } catch (e: Exception) {
+            val errorType = parseErrorType(e)
+            _state.value = TranslationState.Error(
+                errorType = errorType,
+                message = "Dil modeli hazır hale getirilemedi: ${e.localizedMessage ?: e.message}",
+                throwable = e
+            )
+            return Result.failure(e)
         }
     }
 
@@ -119,6 +220,7 @@ class TranslationManager(
         onSuccess: () -> Unit = {},
         onFailure: (Exception) -> Unit = {}
     ) {
+        _state.value = TranslationState.DownloadingModel(targetLanguage)
         val conditionsBuilder = DownloadConditions.Builder()
         if (requireWifi) {
             conditionsBuilder.requireWifi()
@@ -128,18 +230,27 @@ class TranslationManager(
         val activeTranslator = synchronized(lock) { translator }
         activeTranslator.downloadModelIfNeeded(conditions)
             .addOnSuccessListener {
+                _state.value = TranslationState.Ready(sourceLanguage, targetLanguage)
                 onSuccess()
             }
             .addOnFailureListener { exception ->
+                val errorType = parseErrorType(exception)
+                _state.value = TranslationState.Error(
+                    errorType = errorType,
+                    message = "Çeviri modeli indirilemedi ($targetLanguage): ${exception.localizedMessage ?: exception.message}",
+                    throwable = exception
+                )
                 onFailure(exception)
             }
     }
 
     /**
      * Coroutine uyumlu model indirme metodu.
+     * İndirme sırasında internet kesilirse uygulamayı çökertmeden StateFlow üzerinden hata iletir.
      */
-    suspend fun downloadModelIfNeeded(requireWifi: Boolean = false): Boolean =
-        suspendCancellableCoroutine { continuation ->
+    suspend fun downloadModelIfNeeded(requireWifi: Boolean = false): Boolean {
+        _state.value = TranslationState.DownloadingModel(targetLanguage)
+        return suspendCancellableCoroutine { continuation ->
             val conditionsBuilder = DownloadConditions.Builder()
             if (requireWifi) {
                 conditionsBuilder.requireWifi()
@@ -149,26 +260,135 @@ class TranslationManager(
             val activeTranslator = synchronized(lock) { translator }
             activeTranslator.downloadModelIfNeeded(conditions)
                 .addOnSuccessListener {
+                    _state.value = TranslationState.Ready(sourceLanguage, targetLanguage)
                     if (continuation.isActive) continuation.resume(true)
                 }
                 .addOnFailureListener { exception ->
+                    val errorType = parseErrorType(exception)
+                    _state.value = TranslationState.Error(
+                        errorType = errorType,
+                        message = "Model indirme hatası ($targetLanguage): ${exception.localizedMessage ?: exception.message}",
+                        throwable = exception
+                    )
                     if (continuation.isActive) continuation.resumeWithException(exception)
                 }
         }
+    }
+
+    /**
+     * Cihazda indirilmiş olan tüm çeviri modellerinin dil kodlarını listeler.
+     */
+    suspend fun getDownloadedModels(): Set<String> =
+        suspendCancellableCoroutine { continuation ->
+            try {
+                val activeModelManager = modelManagerProvider()
+                activeModelManager.getDownloadedModels(TranslateRemoteModel::class.java)
+                    .addOnSuccessListener { models ->
+                        val languages = models.map { it.language }.toSet()
+                        if (continuation.isActive) continuation.resume(languages)
+                    }
+                    .addOnFailureListener { _ ->
+                        if (continuation.isActive) continuation.resume(emptySet())
+                    }
+            } catch (e: Exception) {
+                if (continuation.isActive) continuation.resume(emptySet())
+            }
+        }
+
+    /**
+     * Kullanılmayan veya istenmeyen bir dil modelini cihazdan silerek depolama alanı açar.
+     *
+     * @param languageCode Silinecek dil paketi kodu (Örn: TranslateLanguage.SPANISH)
+     * @return Silme başarılı ise true, aksi halde false
+     */
+    suspend fun deleteDownloadedModel(languageCode: String): Boolean =
+        suspendCancellableCoroutine { continuation ->
+            try {
+                val model = TranslateRemoteModel.Builder(languageCode).build()
+                val activeModelManager = modelManagerProvider()
+                activeModelManager.deleteDownloadedModel(model)
+                    .addOnSuccessListener {
+                        if (continuation.isActive) continuation.resume(true)
+                    }
+                    .addOnFailureListener { ex ->
+                        _state.value = TranslationState.Error(
+                            errorType = TranslationErrorType.STORAGE_ERROR,
+                            message = "$languageCode dil modeli silinemedi: ${ex.localizedMessage ?: ex.message}",
+                            throwable = ex
+                        )
+                        if (continuation.isActive) continuation.resume(false)
+                    }
+            } catch (e: Exception) {
+                _state.value = TranslationState.Error(
+                    errorType = TranslationErrorType.STORAGE_ERROR,
+                    message = "$languageCode dil modeli silinirken hata oluştu: ${e.localizedMessage ?: e.message}",
+                    throwable = e
+                )
+                if (continuation.isActive) continuation.resume(false)
+            }
+        }
+
+    /**
+     * deleteDownloadedModel için callback tabanlı aşırı yükleme (overload).
+     */
+    fun deleteDownloadedModel(
+        languageCode: String,
+        onSuccess: () -> Unit = {},
+        onFailure: (Exception) -> Unit = {}
+    ) {
+        try {
+            val model = TranslateRemoteModel.Builder(languageCode).build()
+            val activeModelManager = modelManagerProvider()
+            activeModelManager.deleteDownloadedModel(model)
+                .addOnSuccessListener {
+                    onSuccess()
+                }
+                .addOnFailureListener { ex ->
+                    _state.value = TranslationState.Error(
+                        errorType = TranslationErrorType.STORAGE_ERROR,
+                        message = "$languageCode dil modeli silinemedi: ${ex.localizedMessage ?: ex.message}",
+                        throwable = ex
+                    )
+                    onFailure(ex)
+                }
+        } catch (e: Exception) {
+            _state.value = TranslationState.Error(
+                errorType = TranslationErrorType.STORAGE_ERROR,
+                message = "$languageCode dil modeli silinirken hata oluştu: ${e.localizedMessage ?: e.message}",
+                throwable = e
+            )
+            onFailure(e)
+        }
+    }
+
+    /**
+     * Aktif diller haricindeki tüm eski/kullanılmayan dil modellerini silerek cihaz depolama alanı açar.
+     *
+     * @param keepLanguages Korunacak diller kümesi (Varsayılan: mevcut kaynak ve hedef diller)
+     * @return Cihazdan başarıyla silinen dil kodlarının listesi
+     */
+    suspend fun clearUnusedModels(
+        keepLanguages: Set<String> = setOf(sourceLanguage, targetLanguage)
+    ): List<String> {
+        val downloaded = getDownloadedModels()
+        val toDelete = downloaded.filter { it !in keepLanguages }
+        val deletedList = mutableListOf<String>()
+
+        for (lang in toDelete) {
+            val success = deleteDownloadedModel(lang)
+            if (success) {
+                deletedList.add(lang)
+            }
+        }
+        return deletedList
+    }
+
+    // =========================================================================
+    // 2. ÇEVİRİ, LRU ÖNBELLEK VE ZAMAN AŞIMI (TIMEOUT & IN-FLIGHT CONTROLS)
+    // =========================================================================
 
     /**
      * Callback tabanlı çeviri fonksiyonu.
-     *
-     * Ortak çeviri mantığını kullanır:
-     * 1. LRU önbellekte varsa hemen döner.
-     * 2. Metin şu an ML Kit tarafından çevriliyorsa yeni çağrı açmaz; bu isteği bekleyenler listesine ekler.
-     * 3. İlk defa isteniyorsa ML Kit çevirisini başlatır.
-     * 4. Başarılı çeviriyi LRU önbelleğe yazar ve tüm bekleyenlere iletir.
-     * 5. Başarısız çeviriyi önbelleğe yazmaz, bekleyenler listesinden çıkarır ve hatayı iletir.
-     *
-     * @param text Çevrilecek metin
-     * @param onSuccess Başarılı çeviri sonucunu döndüren callback
-     * @param onError Hata oluştuğunda tetiklenen callback
      */
     fun translate(
         text: String,
@@ -221,25 +441,72 @@ class TranslationManager(
     }
 
     /**
-     * OCR modülünden gelen Flow<List<TextEntity>> akışını dinler.
-     * UI thread'i bloklamamak için Coroutines (Dispatchers.Default veya IO) ile asenkron çevirir.
+     * Zaman aşımı (withTimeoutOrNull) korumalı tekil metin çeviri fonksiyonu.
+     * Süre dolduğunda coroutine iptal edilir, bellek zorlanmaz ve null döndürülür.
      *
-     * Her metin için öncelikle 3. haftada kurulan 500 eleman sınırlı LRU Cache kontrol edilir:
-     * - Cache'te varsa anında oradan alınır (gereksiz ML Kit çağrısı yapılmaz).
-     * - Yoksa ML Kit Translation ile çevrilip LRU Cache'e eklenir.
-     * - Orijinal metnin Rect koordinatları korunarak TranslatedEntity(original, translated, rect)
-     *   oluşturulur ve Overlay modülü için Flow olarak yayınlanır.
+     * @param text Çevrilecek metin
+     * @param timeoutMs Zaman aşımı süresi (Varsayılan: DEFAULT_TRANSLATION_TIMEOUT_MS)
+     * @return Başarılıysa çevrilmiş metin, zaman aşımı olduysa null
+     */
+    suspend fun translateWithTimeout(
+        text: String,
+        timeoutMs: Long = DEFAULT_TRANSLATION_TIMEOUT_MS
+    ): String? {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return ""
+
+        val result = withTimeoutOrNull(timeoutMs) {
+            translate(trimmed)
+        }
+
+        if (result == null) {
+            _state.value = TranslationState.Error(
+                errorType = TranslationErrorType.TIMEOUT,
+                message = "Metin çevirisi zaman aşımına uğradı ($timeoutMs ms): $trimmed"
+            )
+        }
+        return result
+    }
+
+    /**
+     * Yoğun sahne geçişlerinde devam eden tüm in-flight çevirileri derhal iptal eder.
+     * Kuyrukta bekleyen çevirilerin belleği şişirmesini önler.
+     */
+    fun cancelOngoingTranslations() {
+        val waitersToCancel: List<TranslationCallback>
+        synchronized(lock) {
+            waitersToCancel = inFlightRequests.values.flatten()
+            inFlightRequests.clear()
+        }
+        val cancelException = CancellationException("Yoğun sahne geçişi nedeniyle bekleyen çeviriler iptal edildi.")
+        for (waiter in waitersToCancel) {
+            try {
+                waiter.onError(cancelException)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * OCR modülünden gelen Flow<List<TextEntity>> akışını dinler.
+     *
+     * Yoğun sahne geçişlerinde paralel çeviri ve LRU Cache yapısının belleği zorlamaması için:
+     * - withTimeoutOrNull ile her kare/blok çevirisine zaman aşımı sınırı koyulur.
+     * - Zaman aşımına uğrayan çeviriler iptal edilir, çökme engellenir.
+     * - Kesintisiz akış için orijinal metinler ve koordinatlar (Rect) korunarak Flow<List<TranslatedEntity>>
+     *   yayınlanır.
      *
      * @param sourceFlow OCR modülünden akan TextEntity listesi akışı
      * @param dispatcher Asenkron işlemlerin çalışacağı CoroutineDispatcher (Varsayılan: Dispatchers.Default)
+     * @param timeoutMs Kare başına maksimum çeviri süresi (Varsayılan: DEFAULT_TRANSLATION_TIMEOUT_MS)
      * @return Orijinal koordinatları korunmuş TranslatedEntity listelerinden oluşan Flow akışı
      */
     fun translateFlow(
         sourceFlow: Flow<List<TextEntity>>,
-        dispatcher: CoroutineDispatcher = Dispatchers.Default
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        timeoutMs: Long = DEFAULT_TRANSLATION_TIMEOUT_MS
     ): Flow<List<TranslatedEntity>> = sourceFlow
         .map { entities ->
-            translateEntities(entities, dispatcher)
+            translateEntities(entities, dispatcher, timeoutMs)
         }
         .flowOn(dispatcher)
 
@@ -248,45 +515,69 @@ class TranslationManager(
      */
     fun translate(
         sourceFlow: Flow<List<TextEntity>>,
-        dispatcher: CoroutineDispatcher = Dispatchers.Default
-    ): Flow<List<TranslatedEntity>> = translateFlow(sourceFlow, dispatcher)
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        timeoutMs: Long = DEFAULT_TRANSLATION_TIMEOUT_MS
+    ): Flow<List<TranslatedEntity>> = translateFlow(sourceFlow, dispatcher, timeoutMs)
 
     /**
      * Verilen TextEntity listesindeki her bir metni arka planda asenkron ve eşzamanlı olarak çevirir.
-     * Orijinal Rect koordinatlarını koruyarak TranslatedEntity listesi döndürür.
+     * withTimeoutOrNull koruması sayesinde yoğun geçişlerde belleğin şişmesi ve donmalar engellenir.
      *
      * @param entities Çevrilecek TextEntity listesi
      * @param dispatcher Asenkron coroutine'lerin çalışacağı CoroutineDispatcher
-     * @return Orijinal koordinatları korunmuş TranslatedEntity listesi
+     * @param timeoutMs Zaman aşımı süresi
+     * @return Orijinal koordinatları korunmuş kesintisiz TranslatedEntity listesi
      */
     suspend fun translateEntities(
         entities: List<TextEntity>,
-        dispatcher: CoroutineDispatcher = Dispatchers.Default
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        timeoutMs: Long = DEFAULT_TRANSLATION_TIMEOUT_MS
     ): List<TranslatedEntity> = withContext(dispatcher) {
         if (entities.isEmpty()) return@withContext emptyList()
 
-        coroutineScope {
-            entities.map { entity ->
-                async {
-                    val original = entity.originalText
-                    val trimmed = original.trim()
-                    val translated = if (trimmed.isEmpty()) {
-                        ""
-                    } else {
-                        try {
-                            translate(trimmed)
-                        } catch (e: Exception) {
-                            // Çeviri hatasında akışın kopmaması için varsa mevcut çeviri veya orijinal metin korunur
-                            entity.translatedText ?: original
+        val startTime = System.currentTimeMillis()
+        _state.value = TranslationState.Translating(entities.size)
+
+        val result = withTimeoutOrNull(timeoutMs) {
+            coroutineScope {
+                entities.map { entity ->
+                    async {
+                        val original = entity.originalText
+                        val trimmed = original.trim()
+                        val translated = if (trimmed.isEmpty()) {
+                            ""
+                        } else {
+                            try {
+                                translate(trimmed)
+                            } catch (e: Exception) {
+                                // Çeviri hatasında akışın kopmaması için varsa mevcut çeviri veya orijinal metin korunur
+                                entity.translatedText ?: original
+                            }
                         }
+                        TranslatedEntity(
+                            original = original,
+                            translated = translated,
+                            rect = entity.boundingBox
+                        )
                     }
-                    TranslatedEntity(
-                        original = original,
-                        translated = translated,
-                        rect = entity.boundingBox
-                    )
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
+        }
+
+        if (result != null) {
+            val elapsed = System.currentTimeMillis() - startTime
+            _state.value = TranslationState.Success(entities.size, elapsed)
+            result
+        } else {
+            // Zaman aşımı oluştu (Yoğun sahne geçişi vb.)
+            _state.value = TranslationState.Error(
+                errorType = TranslationErrorType.TIMEOUT,
+                message = "Yoğun sahne geçişi nedeniyle çeviri zaman aşımına uğradı ($timeoutMs ms)."
+            )
+            // Akışın kopmaması için güvenli fallback listesi döner
+            entities.map { entity ->
+                entity.toTranslatedEntity(entity.translatedText ?: entity.originalText)
+            }
         }
     }
 
@@ -335,7 +626,6 @@ class TranslationManager(
                 .addOnSuccessListener { translatedText ->
                     val waiters: List<TranslationCallback>
                     synchronized(lock) {
-                        // Eğer bu işlem sürerken dil değiştiyse veya manager kapatıldıysa eski sonucu yoksay
                         if (isClosed || translator !== activeTranslator) {
                             return@addOnSuccessListener
                         }
@@ -368,6 +658,32 @@ class TranslationManager(
                         } catch (_: Throwable) {}
                     }
                 }
+        }
+    }
+
+    /**
+     * Hata nesnesini inceleyerek uygun TranslationErrorType değerini belirler.
+     */
+    private fun parseErrorType(e: Throwable): TranslationErrorType {
+        val msg = e.message?.lowercase().orEmpty()
+        return when {
+            e is java.net.UnknownHostException ||
+                e is java.io.IOException ||
+                msg.contains("network") ||
+                msg.contains("connection") ||
+                msg.contains("connect") ||
+                msg.contains("socket") -> TranslationErrorType.NETWORK_UNAVAILABLE
+
+            msg.contains("not found") ||
+                msg.contains("missing") -> TranslationErrorType.MODEL_NOT_FOUND
+
+            msg.contains("download") -> TranslationErrorType.DOWNLOAD_FAILED
+
+            e is CancellationException ||
+                msg.contains("timeout") ||
+                msg.contains("timed out") -> TranslationErrorType.TIMEOUT
+
+            else -> TranslationErrorType.TRANSLATION_FAILED
         }
     }
 
@@ -417,20 +733,15 @@ class TranslationManager(
                 waiter.onError(cancelException)
             } catch (_: Throwable) {}
         }
+        _state.value = TranslationState.Idle
     }
 }
 
 /**
  * Flow<List<TextEntity>> akışı üzerinde zincirleme (chaining) çağrı için uzantı fonksiyonu.
- *
- * Örnek kullanım:
- * ocrTextEntitiesFlow
- *     .translateWith(translationManager, Dispatchers.Default)
- *     .collect { translatedList ->
- *         overlayManager.showTranslations(...)
- *     }
  */
 fun Flow<List<TextEntity>>.translateWith(
     translationManager: TranslationManager,
-    dispatcher: CoroutineDispatcher = Dispatchers.Default
-): Flow<List<TranslatedEntity>> = translationManager.translateFlow(this, dispatcher)
+    dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    timeoutMs: Long = TranslationManager.DEFAULT_TRANSLATION_TIMEOUT_MS
+): Flow<List<TranslatedEntity>> = translationManager.translateFlow(this, dispatcher, timeoutMs)

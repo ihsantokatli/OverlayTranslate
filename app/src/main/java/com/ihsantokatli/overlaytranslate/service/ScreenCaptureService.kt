@@ -301,9 +301,24 @@ class ScreenCaptureService : Service() {
 
         translationManager = TranslationManager(sourceLang, targetLang)
 
-        setStatus("Çeviri modeli indiriliyor...")
+        // TranslationManager StateFlow akışını dinleyerek anlamlı durum/hata bildirimlerini servise yansıt
         scope.launch {
-            runCatching { translationManager.downloadModelIfNeeded() }
+            translationManager.state.collect { state ->
+                when (state) {
+                    is com.ihsantokatli.overlaytranslate.translation.TranslationState.DownloadingModel ->
+                        setStatus(state.message)
+                    is com.ihsantokatli.overlaytranslate.translation.TranslationState.Ready ->
+                        setStatus("Hazır")
+                    is com.ihsantokatli.overlaytranslate.translation.TranslationState.Error ->
+                        setStatus(state.message, isError = true)
+                    else -> {}
+                }
+            }
+        }
+
+        setStatus("Çeviri modeli kontrol ediliyor...")
+        scope.launch {
+            runCatching { translationManager.ensureModelsAvailable() }
                 .onSuccess { setStatus("Hazır") }
                 .onFailure { e ->
                     Log.e(TAG, "Çeviri modeli indirilemedi", e)
@@ -336,6 +351,7 @@ class ScreenCaptureService : Service() {
             ocrManager.close()
         }
         if (::translationManager.isInitialized) {
+            translationManager.cancelOngoingTranslations()
             translationManager.close()
         }
         if (::overlayManager.isInitialized) {
@@ -636,7 +652,8 @@ class ScreenCaptureService : Service() {
                         val key = entity.originalText.trim()
                         val cached = translationCache[key]
                         val t = cached ?: runCatching {
-                            translationManager.translate(entity.originalText)
+                            translationManager.translateWithTimeout(entity.originalText, timeoutMs = 2000L)
+                                ?: entity.originalText
                         }.onFailure { ex ->
                             Log.e(TAG, "Çeviri hatası", ex)
                             setStatus("Çeviri hatası", isError = true)

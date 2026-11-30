@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.ihsantokatli.overlaytranslate.model.TranslationHistoryItem
 import com.ihsantokatli.overlaytranslate.service.ScreenCaptureService
+import com.ihsantokatli.overlaytranslate.translation.TranslationManager
 import com.ihsantokatli.overlaytranslate.ui.theme.OverlayTranslateTheme
 
 /**
@@ -387,6 +388,54 @@ fun SettingsScreen(
                     label = { Text(color) }
                 )
             }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Text("Model Depolama Yönetimi", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+        Text(
+            text = "Cihazda yer açmak için seçili kaynak ve hedef diller dışındaki eski ve kullanılmayan çeviri modellerini silebilirsiniz.",
+            fontSize = 12.sp,
+            color = Color.Gray,
+            modifier = Modifier.padding(top = 4.dp, bottom = 8.dp)
+        )
+
+        var storageCleanStatus by remember { mutableStateOf<String?>(null) }
+        var isCleaning by remember { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
+
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    isCleaning = true
+                    storageCleanStatus = "Kullanılmayan modeller kontrol ediliyor..."
+                    try {
+                        val tm = TranslationManager()
+                        val deleted = tm.clearUnusedModels()
+                        storageCleanStatus = if (deleted.isNotEmpty()) {
+                            "${deleted.size} eski dil modeli silindi (${deleted.joinToString()}). Depolama alanı açıldı."
+                        } else {
+                            "Silinecek eski model bulunamadı; depolama optimize durumda."
+                        }
+                    } catch (e: Exception) {
+                        storageCleanStatus = "Temizleme hatası: ${e.message}"
+                    } finally {
+                        isCleaning = false
+                    }
+                }
+            },
+            enabled = !isCleaning
+        ) {
+            Text(if (isCleaning) "Temizleniyor..." else "🗑️ Eski Modelleri Sil ve Alan Aç")
+        }
+
+        storageCleanStatus?.let { status ->
+            Text(
+                text = status,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(top = 6.dp)
+            )
         }
 
         Spacer(modifier = Modifier.height(24.dp))
