@@ -3,9 +3,12 @@ package com.ihsantokatli.overlaytranslate.service
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -15,6 +18,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -29,6 +33,7 @@ import android.util.Log
 import android.view.Display
 import android.view.Surface
 import com.google.mlkit.nl.translate.TranslateLanguage
+import com.ihsantokatli.overlaytranslate.MainActivity
 import com.ihsantokatli.overlaytranslate.model.TextEntity
 import com.ihsantokatli.overlaytranslate.model.TranslationHistoryItem
 import com.ihsantokatli.overlaytranslate.ocr.OcrManager
@@ -36,15 +41,19 @@ import com.ihsantokatli.overlaytranslate.overlay.OverlayManager
 import com.ihsantokatli.overlaytranslate.overlay.OverlayStyle
 import com.ihsantokatli.overlaytranslate.translation.TranslationManager
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -61,6 +70,10 @@ class ScreenCaptureService : Service() {
         private const val TAG = "ScreenCaptureService"
         private const val CHANNEL_ID = "screen_capture_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val STOPPED_CHANNEL_ID = "screen_capture_alerts"
+        private const val STOPPED_NOTIFICATION_ID = 1002
+        private const val PROJECTION_STOPPED_MESSAGE =
+            "Ekran paylaşımı sistem tarafından sonlandırıldı. Devam etmek için uygulamadan yeniden izin verin."
         private const val FRAME_INTERVAL_MS = 500L
         private const val MAX_SHOWN_ENTRIES = 200
         private const val MAX_TRANSLATION_CACHE = 500
@@ -146,13 +159,23 @@ class ScreenCaptureService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    private val frameChannel = Channel<Bitmap>(
+    private data class CapturedFrame(val bitmap: Bitmap, val generation: Long)
+
+    private val frameChannel = Channel<CapturedFrame>(
         capacity = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
-        onUndeliveredElement = { bitmap -> bitmap.recycle() }
+        onUndeliveredElement = { frame -> frame.bitmap.recycle() }
     )
 
-    val frames: Flow<Bitmap> = frameChannel.receiveAsFlow()
+    val frames: Flow<Bitmap> = frameChannel.receiveAsFlow().mapNotNull { frame ->
+        // Kanal alıcısına teslim edilmiş ama henüz işlenmemiş eski kareleri de ele.
+        if (isCurrentFrame(frame.generation)) {
+            frame.bitmap
+        } else {
+            frame.bitmap.recycle()
+            null
+        }
+    }
 
     private lateinit var ocrManager: OcrManager
 
@@ -181,7 +204,7 @@ class ScreenCaptureService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val finishHiding = Runnable {
-        if (captureState == CaptureState.HIDING) {
+        if (!isShuttingDown && !isCapturePaused && captureState == CaptureState.HIDING) {
             captureState = CaptureState.CAPTURING
             Log.d(TAG, "Gizleme bitti; temiz kare bekleniyor")
             mainHandler.postDelayed(captureTimeout, CAPTURE_TIMEOUT_MS)
@@ -189,7 +212,7 @@ class ScreenCaptureService : Service() {
     }
 
     private val captureTimeout = Runnable {
-        if (captureState == CaptureState.CAPTURING) {
+        if (!isShuttingDown && !isCapturePaused && captureState == CaptureState.CAPTURING) {
             Log.d(TAG, "Temiz kare gelmedi (statik ekran); IDLE'e dönülüyor")
             overlayManager.setVisible(true)
             captureState = CaptureState.IDLE
@@ -215,6 +238,25 @@ class ScreenCaptureService : Service() {
     private var pendingCaptureSize: CaptureSize? = null
 
     private var captureGeneration = 0L
+    private var isCapturePaused = false
+    private var isShuttingDown = false
+    private var translationJob: Job? = null
+    private var modelStatus = "Çeviri modeli indiriliyor..."
+
+    private val powerManager: PowerManager by lazy {
+        getSystemService(PowerManager::class.java)
+    }
+
+    private var powerReceiverRegistered = false
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> updateCapturePowerState(isInteractive = false)
+                Intent.ACTION_SCREEN_ON -> updateCapturePowerState(isInteractive = true)
+                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> updateCapturePowerState()
+            }
+        }
+    }
 
     private val displayManager: DisplayManager by lazy {
         getSystemService(DisplayManager::class.java)
@@ -227,6 +269,7 @@ class ScreenCaptureService : Service() {
         override fun onDisplayRemoved(displayId: Int) = Unit
 
         override fun onDisplayChanged(displayId: Int) {
+            if (isShuttingDown) return
             if (displayId != Display.DEFAULT_DISPLAY) return
             val newSize = getCurrentDisplaySize() ?: return
 
@@ -244,6 +287,7 @@ class ScreenCaptureService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onCapturedContentResize(width: Int, height: Int) {
+            if (isShuttingDown) return
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
             if (width <= 0 || height <= 0) return
 
@@ -255,9 +299,7 @@ class ScreenCaptureService : Service() {
         }
 
         override fun onStop() {
-            releaseCaptureResources()
-            mediaProjection = null
-            stopSelf()
+            stopCaptureService(PROJECTION_STOPPED_MESSAGE, projectionAlreadyStopped = true)
         }
     }
 
@@ -266,7 +308,7 @@ class ScreenCaptureService : Service() {
         createNotificationChannel()
         scope.launch {
             frames.collect { bitmap ->
-                if (captureState == CaptureState.PROCESSING) {
+                if (!isShuttingDown && !isCapturePaused && captureState == CaptureState.PROCESSING) {
                     processFrame(bitmap, buildPreview(bitmap), captureGeneration)
                 } else {
                     bitmap.recycle()
@@ -276,6 +318,13 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Aynı izin verisi ikinci kez kullanılamaz; çalışan oturumu yeniden kurma.
+        if (isShuttingDown) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (mediaProjection != null) return START_NOT_STICKY
+
         val resultCode = intent?.getIntExtra(
             EXTRA_RESULT_CODE,
             Activity.RESULT_CANCELED
@@ -288,56 +337,58 @@ class ScreenCaptureService : Service() {
             return START_NOT_STICKY
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                createNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, createNotification())
-        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    createNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, createNotification())
+            }
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            mediaProjection = checkNotNull(manager.getMediaProjection(resultCode, permissionData))
+            mediaProjection?.registerCallback(projectionCallback, mainHandler)
 
-        val manager = getSystemService(MediaProjectionManager::class.java)
-        mediaProjection = manager.getMediaProjection(resultCode, permissionData)
-        mediaProjection?.registerCallback(
-            projectionCallback,
-            Handler(Looper.getMainLooper())
-        )
-
-        // Geçmiş yalnızca ilk başlatmada diskten okunur.
-        loadHistoryIfNeeded(this)
-
-        if (!displayListenerRegistered) {
+            loadHistoryIfNeeded(this)
             displayManager.registerDisplayListener(displayListener, mainHandler)
             displayListenerRegistered = true
-        }
 
-        val sourceLang = intent?.getStringExtra(EXTRA_SOURCE_LANGUAGE)
-            ?: TranslateLanguage.ENGLISH
-        val targetLang = intent?.getStringExtra(EXTRA_TARGET_LANGUAGE)
-            ?: TranslateLanguage.TURKISH
+            val sourceLang = intent?.getStringExtra(EXTRA_SOURCE_LANGUAGE)
+                ?: TranslateLanguage.ENGLISH
+            val targetLang = intent?.getStringExtra(EXTRA_TARGET_LANGUAGE)
+                ?: TranslateLanguage.TURKISH
 
-        ocrManager = OcrManager()
-        ocrManager.setLanguage(sourceLang)
+            ocrManager = OcrManager()
+            ocrManager.setLanguage(sourceLang)
+            overlayManager = OverlayManager(applicationContext, buildOverlayStyle(intent))
+            translationManager = TranslationManager(sourceLang, targetLang)
 
-        overlayManager = OverlayManager(applicationContext, buildOverlayStyle(intent))
+            registerPowerReceiver()
+            // Yayınlar sticky değildir; servis tasarruf modunda/ekran kapalıyken de başlayabilir.
+            updateCapturePowerState()
+            if (isShuttingDown) return START_NOT_STICKY
+            startScreenCapture()
+            _isRunning.value = true
+            getSystemService(NotificationManager::class.java).cancel(STOPPED_NOTIFICATION_ID)
 
-        translationManager = TranslationManager(sourceLang, targetLang)
-
-        setStatus("Çeviri modeli indiriliyor...")
-        scope.launch {
-            runCatching { translationManager.downloadModelIfNeeded() }
-                .onSuccess { setStatus("Hazır") }
-                .onFailure { e ->
-                    Log.e(TAG, "Çeviri modeli indirilemedi", e)
-                    setStatus("Model indirilemedi", isError = true)
+            scope.launch {
+                try {
+                    translationManager.downloadModelIfNeeded()
+                    modelStatus = "Hazır"
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (exception: Exception) {
+                    Log.e(TAG, "Çeviri modeli indirilemedi", exception)
+                    modelStatus = "Model indirilemedi"
                 }
+                if (!isShuttingDown && !isCapturePaused) setStatus(modelStatus)
+            }
+        } catch (exception: Exception) {
+            Log.e(TAG, "Ekran yakalama başlatılamadı", exception)
+            stopCaptureService("Ekran yakalama başlatılamadı. Uygulamadan yeniden izin verin.")
         }
-
-        _isRunning.value = true
-
-        startScreenCapture()
 
         return START_NOT_STICKY
     }
@@ -351,36 +402,123 @@ class ScreenCaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
-        releaseCaptureResources()
-        mediaProjection?.let { projection ->
-            projection.unregisterCallback(projectionCallback)
-            projection.stop()
-        }
-        mediaProjection = null
+        if (!isShuttingDown) setStatus(null)
+        cleanUpSession()
+        super.onDestroy()
+    }
 
-        frameChannel.close()
-        frameChannel.tryReceive().getOrNull()?.recycle()
+    private fun registerPowerReceiver() {
+        if (powerReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(powerReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(powerReceiver, filter)
+        }
+        powerReceiverRegistered = true
+    }
+
+    private fun updateCapturePowerState(isInteractive: Boolean = powerManager.isInteractive) {
+        if (isShuttingDown) return
+        val powerSave = powerManager.isPowerSaveMode
+        val shouldPause = !isInteractive || powerSave
+        try {
+            if (shouldPause != isCapturePaused) {
+                isCapturePaused = shouldPause
+                invalidatePendingFrames()
+                if (shouldPause) {
+                    imageReader?.setOnImageAvailableListener(null, null)
+                    // Oturumu/display'i koru: Android 14+ aynı token ile ikinci display'e izin vermez.
+                    virtualDisplay?.setSurface(null)
+                    imageReader?.acquireLatestImage()?.close()
+                    overlayManager.setVisible(false)
+                    Log.i(TAG, "Ekran yakalama duraklatıldı")
+                } else {
+                    val size = pendingCaptureSize ?: if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        getCurrentDisplaySize()
+                    } else null
+                    pendingCaptureSize = null
+                    if (size != null) resizeScreenCapture(size)
+                    if (isShuttingDown) return
+                    imageReader?.let { reader ->
+                        reader.acquireLatestImage()?.close()
+                        reader.setOnImageAvailableListener({ onImageAvailable(it) }, mainHandler)
+                        virtualDisplay?.setSurface(reader.surface)
+                    }
+                    if (overlayManager.isOverlayShowing()) {
+                        overlayManager.showTranslations(emptyList())
+                    }
+                    overlayManager.setVisible(true)
+                    Log.i(TAG, "Ekran yakalama devam ediyor")
+                }
+            }
+            val message = when {
+                !isInteractive -> "Ekran kapalı; çeviri duraklatıldı"
+                powerSave -> "Pil tasarrufu açık; çeviri duraklatıldı"
+                else -> modelStatus
+            }
+            setStatus(message)
+            getSystemService(NotificationManager::class.java).notify(
+                NOTIFICATION_ID,
+                createNotification(if (shouldPause) message else "Ekrandaki metinler çevriliyor")
+            )
+        } catch (exception: Exception) {
+            Log.e(TAG, "Yakalama duraklatma/devam işlemi başarısız", exception)
+            stopCaptureService("Ekran yakalamaya devam edilemedi. Uygulamadan yeniden izin verin.")
+        }
+    }
+
+    private fun stopCaptureService(message: String, projectionAlreadyStopped: Boolean = false) {
+        if (isShuttingDown) return
+        setStatus(message)
+        cleanUpSession(projectionAlreadyStopped)
+        releaseSafely("Sonlanma bildirimi") { showStoppedNotification(message) }
+        stopSelf()
+    }
+
+    /** onStop ve onDestroy yarışsa da her kaynak yalnızca bir kez kapatılır. */
+    private fun cleanUpSession(projectionAlreadyStopped: Boolean = false) {
+        if (isShuttingDown) return
+        isShuttingDown = true
+        _isRunning.value = false
+        invalidatePendingFrames()
         scope.cancel()
-        mainHandler.removeCallbacks(finishHiding)
-        mainHandler.removeCallbacks(captureTimeout)
-        captureState = CaptureState.IDLE
-        if (::ocrManager.isInitialized) {
-            ocrManager.close()
-        }
-        if (::translationManager.isInitialized) {
-            translationManager.close()
-        }
-        if (::overlayManager.isInitialized) {
-            overlayManager.hideOverlay()
+        frameChannel.cancel()
+
+        if (powerReceiverRegistered) {
+            powerReceiverRegistered = false
+            releaseSafely("Güç alıcısı") { unregisterReceiver(powerReceiver) }
         }
         if (displayListenerRegistered) {
-            displayManager.unregisterDisplayListener(displayListener)
             displayListenerRegistered = false
+            releaseSafely("Ekran dinleyicisi") { displayManager.unregisterDisplayListener(displayListener) }
         }
+        val projection = mediaProjection
+        mediaProjection = null
+        if (projection != null) {
+            releaseSafely("Projection callback") { projection.unregisterCallback(projectionCallback) }
+        }
+        releaseCaptureResources()
+        if (projection != null && !projectionAlreadyStopped) {
+            releaseSafely("MediaProjection") { projection.stop() }
+        }
+        if (::ocrManager.isInitialized) releaseSafely("OCR") { ocrManager.close() }
+        if (::translationManager.isInitialized) releaseSafely("Çeviri") { translationManager.close() }
+        if (::overlayManager.isInitialized) releaseSafely("Overlay") { overlayManager.hideOverlay() }
+        translationCache.clear()
+        releaseSafely("Ön plan bildirimi") { stopForeground(STOP_FOREGROUND_REMOVE) }
+    }
 
-        _isRunning.value = false
-
-        super.onDestroy()
+    private inline fun releaseSafely(resource: String, release: () -> Unit) {
+        try {
+            release()
+        } catch (exception: Exception) {
+            Log.w(TAG, "$resource temizlenemedi", exception)
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -407,24 +545,55 @@ class ScreenCaptureService : Service() {
 
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(channel)
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    STOPPED_CHANNEL_ID,
+                    "Ekran paylaşımı uyarıları",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply { description = "Ekran paylaşımı beklenmedik şekilde sonlandığında gösterilir" }
+            )
         }
     }
 
-    private fun createNotification(): Notification {
+    private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
+        this,
+        0,
+        Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    private fun createNotification(message: String = "Ekrandaki metinler çevriliyor"): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("Ekran çevirisi etkin")
-            .setContentText("Ekrandaki metinler çevriliyor")
+            .setContentTitle(if (isCapturePaused) "Ekran çevirisi duraklatıldı" else "Ekran çevirisi etkin")
+            .setContentText(message)
+            .setContentIntent(openAppIntent())
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
             .build()
     }
 
+    private fun showStoppedNotification(message: String) {
+        val manager = getSystemService(NotificationManager::class.java)
+        // Bildirim izni reddedilmişse uygulamadaki statusMessage uyarısı korunur.
+        if (!manager.areNotificationsEnabled()) return
+        val notification = NotificationCompat.Builder(this, STOPPED_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("Ekran çevirisi durduruldu")
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setContentIntent(openAppIntent())
+            .setAutoCancel(true)
+            .build()
+        manager.notify(STOPPED_NOTIFICATION_ID, notification)
+    }
+
     private fun startScreenCapture() {
-        val projection = mediaProjection ?: return
-        val size = pendingCaptureSize ?: getCurrentDisplaySize() ?: run {
-            Log.e(TAG, "Ekran ölçüsü alınamadı; yakalama başlatılamıyor")
-            stopSelf()
-            return
+        val projection = checkNotNull(mediaProjection)
+        val size = checkNotNull(pendingCaptureSize ?: getCurrentDisplaySize()) {
+            "Ekran ölçüsü alınamadı"
         }
         pendingCaptureSize = null
 
@@ -440,26 +609,19 @@ class ScreenCaptureService : Service() {
             size.height,
             size.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
+            if (isCapturePaused) null else reader.surface,
             null,
             Handler(Looper.getMainLooper())
         )
 
-        if (virtualDisplay == null) {
-            reader.setOnImageAvailableListener(null, null)
-            reader.close()
-            imageReader = null
-            captureWidth = 0
-            captureHeight = 0
-            captureDensityDpi = 0
-            Log.e(TAG, "VirtualDisplay oluşturulamadı")
-            stopSelf()
-        }
+        checkNotNull(virtualDisplay) { "VirtualDisplay oluşturulamadı" }
     }
 
     private fun createImageReader(width: Int, height: Int): ImageReader =
         ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2).apply {
-            setOnImageAvailableListener({ reader -> onImageAvailable(reader) }, mainHandler)
+            if (!isCapturePaused) {
+                setOnImageAvailableListener({ reader -> onImageAvailable(reader) }, mainHandler)
+            }
         }
 
     private fun publishFrame(bitmap: Bitmap): Boolean {
@@ -467,7 +629,7 @@ class ScreenCaptureService : Service() {
         if (now - lastFlowFrameAt < FRAME_INTERVAL_MS) return false
 
         val frameCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return false
-        val result = frameChannel.trySend(frameCopy)
+        val result = frameChannel.trySend(CapturedFrame(frameCopy, captureGeneration))
 
         if (result.isSuccess) {
             lastFlowFrameAt = now
@@ -499,6 +661,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun resizeScreenCapture(newSize: CaptureSize) {
+        if (isShuttingDown) return
         val width = newSize.width
         val height = newSize.height
         val densityDpi = newSize.densityDpi
@@ -506,7 +669,7 @@ class ScreenCaptureService : Service() {
 
         val display = virtualDisplay
         val oldReader = imageReader
-        if (display == null || oldReader == null) {
+        if (isCapturePaused || display == null || oldReader == null) {
             pendingCaptureSize = newSize
             return
         }
@@ -535,14 +698,14 @@ class ScreenCaptureService : Service() {
             display.resize(width, height, densityDpi)
             display.setSurface(replacementReader.surface)
         } catch (exception: Exception) {
-            replacementReader.setOnImageAvailableListener(null, null)
-            replacementReader.close()
+            closeImageReader(replacementReader)
             val rollbackFailure = runCatching {
                 display.resize(captureWidth, captureHeight, captureDensityDpi)
                 display.setSurface(oldReader.surface)
             }.exceptionOrNull()
             if (rollbackFailure != null) {
                 exception.addSuppressed(rollbackFailure)
+                stopCaptureService("Ekran yakalama yeniden boyutlandırılamadı. Uygulamadan yeniden izin verin.")
             }
             Log.e(TAG, "Ekran yakalama yeniden boyutlandırılamadı", exception)
             return
@@ -555,30 +718,40 @@ class ScreenCaptureService : Service() {
         captureRotation = newSize.rotation
         resetFrameStateForResize()
 
-        oldReader.setOnImageAvailableListener(null, null)
-        oldReader.close()
+        closeImageReader(oldReader)
         Log.i(TAG, "Ekran yakalama yeni boyuta geçirildi: ${width}x${height}")
     }
 
     private fun resetFrameStateForResize() {
+        invalidatePendingFrames()
+        translationCache.clear()
+        if (::overlayManager.isInitialized && overlayManager.isOverlayShowing()) {
+            overlayManager.showTranslations(emptyList())
+            overlayManager.setVisible(!isCapturePaused && !isShuttingDown)
+        }
+    }
+
+    private fun invalidatePendingFrames() {
         captureGeneration++
         mainHandler.removeCallbacks(finishHiding)
         mainHandler.removeCallbacks(captureTimeout)
+        translationJob?.cancel()
+        translationJob = null
+        while (true) {
+            val frame = frameChannel.tryReceive().getOrNull() ?: break
+            frame.bitmap.recycle()
+        }
         captureState = CaptureState.IDLE
         isProcessing = false
         lastPreview = null
         overlayRects = emptyList()
-        translationCache.clear()
         lastRun = 0L
+        lastFlowFrameAt = 0L
         lastFrameEnd = 0L
-        if (::overlayManager.isInitialized && overlayManager.isOverlayShowing()) {
-            overlayManager.showTranslations(emptyList())
-            overlayManager.setVisible(true)
-        }
     }
 
     private fun onImageAvailable(reader: ImageReader) {
-        if (reader !== imageReader) return
+        if (isShuttingDown || isCapturePaused || reader !== imageReader) return
         val image = try {
             reader.acquireLatestImage()
         } catch (exception: IllegalStateException) {
@@ -652,7 +825,7 @@ class ScreenCaptureService : Service() {
         )
 
         fun finishFrame(redraw: List<TextEntity>?) {
-            if (generation != captureGeneration) return
+            if (!isCurrentFrame(generation)) return
             if (redraw != null) {
                 overlayManager.showTranslations(redraw)
                 overlayRects = redraw.mapNotNull { it.boundingBox }
@@ -665,67 +838,80 @@ class ScreenCaptureService : Service() {
             lastFrameEnd = SystemClock.elapsedRealtime()
         }
 
-        ocrManager.recognize(
-            bitmap,
-            rotation = 0,
-            onSuccess = { entities ->
-                if (generation != captureGeneration) {
+        try {
+            ocrManager.recognize(
+                bitmap,
+                rotation = 0,
+                onSuccess = { entities ->
+                    // OCR tamamlandı; çeviri artık bitmap'e ihtiyaç duymaz. İptalde de sızıntı olmaz.
                     bitmap.recycle()
-                    return@recognize
-                }
-                val ocrMs = SystemClock.elapsedRealtime() - frameStart
-                Log.d("PERF", "OCR süresi=${ocrMs}ms, blok sayısı=${entities.size}")
-                entities.forEach { entity ->
-                    Log.d("OCR", "${entity.originalText} -> ${entity.boundingBox}")
-                }
+                    if (!isCurrentFrame(generation)) return@recognize
+                    val ocrMs = SystemClock.elapsedRealtime() - frameStart
+                    Log.d("PERF", "OCR süresi=${ocrMs}ms, blok sayısı=${entities.size}")
+                    entities.forEach { entity ->
+                        Log.d("OCR", "${entity.originalText} -> ${entity.boundingBox}")
+                    }
 
-                val translateStart = SystemClock.elapsedRealtime()
-                scope.launch {
-                    // Ekrandaki tüm bloklar çevrilip çizilir; önbellekte olanlar
-                    // tekrar çevrilmez. Önceki sürümde yalnızca "yeni" bloklar
-                    // çizildiği için her karede eski çeviriler kayboluyor,
-                    // metinler sabit durmuyordu.
-                    val translated = entities.map { entity ->
-                        val key = entity.originalText.trim()
-                        val cached = translationCache[key]
-                        val t = cached ?: runCatching {
-                            translationManager.translate(entity.originalText)
-                        }.onFailure { ex ->
-                            Log.e(TAG, "Çeviri hatası", ex)
-                            setStatus("Çeviri hatası", isError = true)
-                        }.getOrNull()?.also { result ->
-                            if (key.isNotEmpty()) {
+                    val translateStart = SystemClock.elapsedRealtime()
+                    translationJob = scope.launch {
+                        // Ekrandaki tüm bloklar çevrilip çizilir; önbellekte olanlar
+                        // tekrar çevrilmez. Önceki sürümde yalnızca "yeni" bloklar
+                        // çizildiği için her karede eski çeviriler kayboluyor,
+                        // metinler sabit durmuyordu.
+                        val translated = entities.map { entity ->
+                            ensureActive()
+                            if (!isCurrentFrame(generation)) return@launch
+                            val key = entity.originalText.trim()
+                            val cached = translationCache[key]
+                            val t = cached ?: try {
+                                translationManager.translate(entity.originalText)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (ex: Exception) {
+                                Log.e(TAG, "Çeviri hatası", ex)
+                                if (isCurrentFrame(generation)) setStatus("Çeviri hatası", isError = true)
+                                null
+                            }
+                            ensureActive()
+                            if (!isCurrentFrame(generation)) return@launch
+                            if (cached == null && t != null && key.isNotEmpty()) {
                                 if (translationCache.size >= MAX_TRANSLATION_CACHE) {
                                     translationCache.clear()
                                 }
-                                translationCache[key] = result
+                                translationCache[key] = t
                             }
+                            val updated = entity.copy(translatedText = t)
+                            Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
+                            updated
                         }
-                        val updated = entity.copy(translatedText = t)
-                        Log.d("TR", "${updated.originalText} -> ${updated.translatedText}")
-                        updated
+
+                        val translateMs = SystemClock.elapsedRealtime() - translateStart
+                        val totalMs = SystemClock.elapsedRealtime() - frameStart
+                        Log.d(
+                            "PERF",
+                            "Çeviri süresi=${translateMs}ms, " +
+                                "toplam kare süresi=${totalMs}ms"
+                        )
+
+                        finishFrame(translated)
                     }
-
-                    val translateMs = SystemClock.elapsedRealtime() - translateStart
-                    val totalMs = SystemClock.elapsedRealtime() - frameStart
-                    Log.d(
-                        "PERF",
-                        "Çeviri süresi=${translateMs}ms, " +
-                            "toplam kare süresi=${totalMs}ms"
-                    )
-
+                },
+                onFailure = { exception ->
                     bitmap.recycle()
-                    if (generation != captureGeneration) return@launch
-                    finishFrame(translated)
+                    if (!isCurrentFrame(generation)) return@recognize
+                    Log.e("OCR", "OCR hatası", exception)
+                    finishFrame(null)
                 }
-            },
-            onFailure = { exception ->
-                Log.e("OCR", "OCR hatası", exception)
-                bitmap.recycle()
-                finishFrame(null)
-            }
-        )
+            )
+        } catch (exception: Exception) {
+            bitmap.recycle()
+            Log.e(TAG, "OCR başlatılamadı", exception)
+            finishFrame(null)
+        }
     }
+
+    private fun isCurrentFrame(generation: Long): Boolean =
+        !isShuttingDown && !isCapturePaused && generation == captureGeneration
 
     /**
      * Intent ile gelen ayarlardan overlay stilini üretir.
@@ -895,17 +1081,21 @@ class ScreenCaptureService : Service() {
     }
 
     private fun releaseCaptureResources() {
-        captureGeneration++
-        virtualDisplay?.release()
+        val display = virtualDisplay
         virtualDisplay = null
-
-        imageReader?.setOnImageAvailableListener(null, null)
-        imageReader?.close()
+        if (display != null) releaseSafely("VirtualDisplay") { display.release() }
+        val reader = imageReader
         imageReader = null
+        if (reader != null) closeImageReader(reader)
         captureWidth = 0
         captureHeight = 0
         captureDensityDpi = 0
         captureRotation = -1
         pendingCaptureSize = null
+    }
+
+    private fun closeImageReader(reader: ImageReader) {
+        releaseSafely("ImageReader dinleyicisi") { reader.setOnImageAvailableListener(null, null) }
+        releaseSafely("ImageReader") { reader.close() }
     }
 }
