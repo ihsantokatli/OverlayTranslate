@@ -435,14 +435,7 @@ class OverlayManager(
      */
     fun clear() {
         if (released) return
-        val view = overlayView ?: return
-        try {
-            windowManager.removeView(view)
-        } catch (e: Exception) {
-            e.printStackTrace()
-        } finally {
-            overlayView = null
-        }
+        removeOverlayView()
     }
 
     /**
@@ -450,8 +443,24 @@ class OverlayManager(
      * sonrasındaki tüm çizim/gösterme istekleri `released` sebebiyle yok sayılır.
      */
     fun hideOverlay() {
+        // `released` önce işaretlenir ki geç gelen çizim istekleri yeni view
+        // eklemesin. Ancak mevcut view her durumda kaldırılmalı: `clear()`
+        // released kontrolünde erken döndüğü için burada doğrudan çağrılır.
+        // (Önce `released = true; clear()` yazıldığında view hiç kaldırılmıyor,
+        // "Kapat"a basınca çeviri yazıları ekranda kalıyordu.)
         released = true
-        clear()
+        removeOverlayView()
+    }
+
+    /** Aktif overlay view'ını ekrandan kaldırır; `released` durumundan bağımsızdır. */
+    private fun removeOverlayView() {
+        val view = overlayView ?: return
+        overlayView = null
+        try {
+            windowManager.removeView(view)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
     }
 
     /**
