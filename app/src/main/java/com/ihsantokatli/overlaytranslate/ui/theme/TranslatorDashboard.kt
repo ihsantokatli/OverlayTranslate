@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.StatFs
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,24 +27,11 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.google.mlkit.nl.translate.TranslateLanguage
 import com.ihsantokatli.overlaytranslate.model.TranslationHistoryItem
 import com.ihsantokatli.overlaytranslate.service.ScreenCaptureService
+import com.ihsantokatli.overlaytranslate.translation.TranslationLanguages
+import com.ihsantokatli.overlaytranslate.translation.TranslationModelManager
 import com.ihsantokatli.overlaytranslate.ui.theme.OverlayTranslateTheme
-
-/**
-- Arayüzdeki Türkçe dil etiketlerini ML Kit dil kodlarına çevirir.
-- Kaynak veya hedef dil olarak kullanılır.
- */
-private fun languageCodeOf(label: String): String = when (label) {
-    "İngilizce" -> TranslateLanguage.ENGLISH
-    "Türkçe" -> TranslateLanguage.TURKISH
-    "Korece" -> TranslateLanguage.KOREAN
-    "Japonca" -> TranslateLanguage.JAPANESE
-    "İspanyolca" -> TranslateLanguage.SPANISH
-    "Rusça" -> TranslateLanguage.RUSSIAN
-    else -> TranslateLanguage.ENGLISH
-}
 
 // Kalıcı dil seçimi için SharedPreferences anahtarları
 private const val PREFS_NAME = "translator_prefs"
@@ -56,6 +45,34 @@ private const val KEY_BG_COLOR = "overlayBgColor"
 // Ekranlar arası geçiş için Enum
 enum class DashboardScreen { TRANSLATE, HISTORY, SETTINGS }
 
+/**
+ * Ayarlar ekranındaki dil paketi satırının görünüm modeli.
+ * Yüzde bilinmiyorsa `progressPercent` null kalır ve belirsiz ilerleme çizilir.
+ */
+data class LanguagePackUiItem(
+    val languageLabel: String,
+    val languageCode: String,
+    val isBuiltIn: Boolean = false,
+    val isDownloaded: Boolean = false,
+    val isDownloading: Boolean = false,
+    val progressPercent: Int? = null,
+    val errorMessage: String? = null
+)
+
+/** Dil modeli indirmek için gereken yaklaşık boş alan (MB). */
+private const val MIN_FREE_STORAGE_MB = 100L
+
+/** Cihazda dil modeli indirmeye yetecek boş alan var mı? */
+private fun hasEnoughStorage(minRequiredMb: Long = MIN_FREE_STORAGE_MB): Boolean {
+    return try {
+        val stat = StatFs(Environment.getDataDirectory().path)
+        stat.availableBytes >= minRequiredMb * 1024L * 1024L
+    } catch (_: Exception) {
+        // Ölçülemiyorsa indirmeyi engelleme; ML Kit kendi hatasını döndürür.
+        true
+    }
+}
+
 @Composable
 fun TranslatorDashboard(initialScreen: DashboardScreen = DashboardScreen.TRANSLATE) {
     val context = LocalContext.current
@@ -68,11 +85,21 @@ fun TranslatorDashboard(initialScreen: DashboardScreen = DashboardScreen.TRANSLA
     val prefs = remember {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
+    // Eski sürümlerde artık desteklenmeyen bir dil seçilmiş olabilir; kayıtlı
+    // etiket geçerli değilse varsayılana dönülür.
     var sourceLanguage by remember {
-        mutableStateOf(prefs.getString(KEY_SOURCE, "İngilizce") ?: "İngilizce")
+        mutableStateOf(
+            prefs.getString(KEY_SOURCE, "İngilizce")
+                ?.takeIf { it in TranslationLanguages.labels }
+                ?: "İngilizce"
+        )
     }
     var targetLanguage by remember {
-        mutableStateOf(prefs.getString(KEY_TARGET, "Türkçe") ?: "Türkçe")
+        mutableStateOf(
+            prefs.getString(KEY_TARGET, "Türkçe")
+                ?.takeIf { it in TranslationLanguages.labels }
+                ?: "Türkçe"
+        )
     }
 
     // Overlay ayarları: değerler kalıcı (SharedPreferences). Uygulanması için
@@ -89,7 +116,134 @@ fun TranslatorDashboard(initialScreen: DashboardScreen = DashboardScreen.TRANSLA
 
     var sourceExpanded by remember { mutableStateOf(false) }
     var targetExpanded by remember { mutableStateOf(false) }
-    val languages = listOf("İngilizce", "Türkçe", "Korece", "Japonca", "İspanyolca", "Rusça")
+    val languages = TranslationLanguages.labels
+
+    // --- Çevrimdışı dil paketi yönetimi ---
+    val modelManager = remember { TranslationModelManager(context.applicationContext) }
+    DisposableEffect(modelManager) {
+        onDispose { modelManager.close() }
+    }
+    var languagePacks by remember {
+        mutableStateOf(
+            TranslationLanguages.ALL.map { language ->
+                LanguagePackUiItem(
+                    languageLabel = language.label,
+                    languageCode = language.code,
+                    isBuiltIn = language.isBuiltIn,
+                    // İngilizce modeli uygulamayla birlikte gelir.
+                    isDownloaded = language.isBuiltIn
+                )
+            }
+        )
+    }
+    var packToDelete by remember { mutableStateOf<LanguagePackUiItem?>(null) }
+    var packErrorMessage by remember { mutableStateOf<String?>(null) }
+
+    fun updatePack(
+        languageCode: String,
+        transform: (LanguagePackUiItem) -> LanguagePackUiItem
+    ) {
+        languagePacks = languagePacks.map { pack ->
+            if (pack.languageCode == languageCode) transform(pack) else pack
+        }
+    }
+
+    fun refreshLanguagePacks() {
+        modelManager.downloadedLanguages(
+            onResult = { downloadedCodes ->
+                languagePacks = languagePacks.map { pack ->
+                    if (pack.isDownloading) {
+                        pack
+                    } else {
+                        pack.copy(
+                            isDownloaded = pack.isBuiltIn ||
+                                pack.languageCode in downloadedCodes
+                        )
+                    }
+                }
+            }
+        )
+    }
+
+    fun downloadLanguage(pack: LanguagePackUiItem) {
+        if (pack.isBuiltIn || pack.isDownloading) return
+        if (!hasEnoughStorage()) {
+            packErrorMessage =
+                "${pack.languageLabel} modeli için cihazda en az " +
+                    "$MIN_FREE_STORAGE_MB MB boş alan gerekir."
+            return
+        }
+
+        updatePack(pack.languageCode) {
+            it.copy(
+                isDownloading = true,
+                progressPercent = null,
+                errorMessage = null
+            )
+        }
+        modelManager.download(
+            languageCode = pack.languageCode,
+            onProgress = { percent ->
+                updatePack(pack.languageCode) { it.copy(progressPercent = percent) }
+            },
+            onSuccess = {
+                updatePack(pack.languageCode) {
+                    it.copy(
+                        isDownloading = false,
+                        isDownloaded = true,
+                        progressPercent = 100,
+                        errorMessage = null
+                    )
+                }
+            },
+            onFailure = { exception ->
+                updatePack(pack.languageCode) {
+                    it.copy(
+                        isDownloading = false,
+                        progressPercent = null,
+                        errorMessage = "İndirilemedi: " +
+                            (exception.message ?: "bilinmeyen hata")
+                    )
+                }
+            }
+        )
+    }
+
+    fun deleteLanguage(pack: LanguagePackUiItem) {
+        if (pack.isBuiltIn) return
+
+        val isActive = pack.languageLabel == sourceLanguage ||
+            pack.languageLabel == targetLanguage
+        if (isActive && (isRunning || isPaused)) {
+            packErrorMessage =
+                "${pack.languageLabel} dili çalışan çeviri oturumunda kullanılıyor. " +
+                    "Silmek için önce çeviriyi kapatın."
+            return
+        }
+
+        modelManager.delete(
+            languageCode = pack.languageCode,
+            onSuccess = {
+                updatePack(pack.languageCode) {
+                    it.copy(
+                        isDownloaded = false,
+                        isDownloading = false,
+                        progressPercent = null,
+                        errorMessage = null
+                    )
+                }
+            },
+            onFailure = { exception ->
+                updatePack(pack.languageCode) {
+                    it.copy(
+                        errorMessage = "Silinemedi: " +
+                            (exception.message ?: "bilinmeyen hata")
+                    )
+                }
+            }
+        )
+    }
+    // ---------------------------------------
 
     val projectionManager = context.getSystemService(
         Context.MEDIA_PROJECTION_SERVICE
@@ -104,8 +258,8 @@ fun TranslatorDashboard(initialScreen: DashboardScreen = DashboardScreen.TRANSLA
             val serviceIntent = Intent(context, ScreenCaptureService::class.java).apply {
                 putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(ScreenCaptureService.EXTRA_PERMISSION_DATA, permissionData)
-                putExtra(ScreenCaptureService.EXTRA_SOURCE_LANGUAGE, languageCodeOf(sourceLanguage))
-                putExtra(ScreenCaptureService.EXTRA_TARGET_LANGUAGE, languageCodeOf(targetLanguage))
+                putExtra(ScreenCaptureService.EXTRA_SOURCE_LANGUAGE, TranslationLanguages.codeOf(sourceLanguage))
+                putExtra(ScreenCaptureService.EXTRA_TARGET_LANGUAGE, TranslationLanguages.codeOf(targetLanguage))
                 // Overlay görünüm ayarları (başlatma anında uygulanır)
                 putExtra(ScreenCaptureService.EXTRA_FONT_SCALE, fontScale)
                 putExtra(ScreenCaptureService.EXTRA_OPACITY, overlayOpacity)
@@ -171,8 +325,53 @@ fun TranslatorDashboard(initialScreen: DashboardScreen = DashboardScreen.TRANSLA
     // tarafında da tekrar yüklemeyi engelleyen bir bayrak var.
     LaunchedEffect(Unit) {
         ScreenCaptureService.loadHistoryIfNeeded(context)
+        refreshLanguagePacks()
     }
     val historyItems by ScreenCaptureService.history.collectAsState()
+
+    // Ayarlar sekmesine her girişte indirilmiş modeller yeniden sorgulanır;
+    // servis arka planda model indirmiş olabilir.
+    LaunchedEffect(currentScreen) {
+        if (currentScreen == DashboardScreen.SETTINGS) {
+            refreshLanguagePacks()
+        }
+    }
+
+    // --- Dil paketi dialogları ---
+    packToDelete?.let { pack ->
+        AlertDialog(
+            onDismissRequest = { packToDelete = null },
+            title = { Text("Dil Paketini Sil") },
+            text = {
+                Text(
+                    "${pack.languageLabel} çevrimdışı dil paketi cihazdan " +
+                        "kaldırılsın mı? Çeviri için tekrar indirmeniz gerekir."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        packToDelete = null
+                        deleteLanguage(pack)
+                    }
+                ) { Text("Sil") }
+            },
+            dismissButton = {
+                TextButton(onClick = { packToDelete = null }) { Text("Vazgeç") }
+            }
+        )
+    }
+
+    packErrorMessage?.let { message ->
+        AlertDialog(
+            onDismissRequest = { packErrorMessage = null },
+            title = { Text("Dil Paketi") },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(onClick = { packErrorMessage = null }) { Text("Tamam") }
+            }
+        )
+    }
 
     Scaffold(
         bottomBar = {
@@ -237,12 +436,8 @@ fun TranslatorDashboard(initialScreen: DashboardScreen = DashboardScreen.TRANSLA
                                         onDismissRequest = { sourceExpanded = false }
                                     ) {
                                         languages.forEach { lang ->
-                                            val supported = lang != "Rusça"
                                             DropdownMenuItem(
-                                                text = {
-                                                    Text(text = if (supported) lang else "$lang (OCR desteklenmiyor)")
-                                                },
-                                                enabled = supported,
+                                                text = { Text(text = lang) },
                                                 onClick = {
                                                     sourceLanguage = lang
                                                     sourceExpanded = false
@@ -339,7 +534,10 @@ fun TranslatorDashboard(initialScreen: DashboardScreen = DashboardScreen.TRANSLA
                     onColorChange = {
                         selectedBgColor = it
                         prefs.edit().putString(KEY_BG_COLOR, it).apply()
-                    }
+                    },
+                    languagePacks = languagePacks,
+                    onDownloadLanguage = ::downloadLanguage,
+                    onDeleteLanguage = { pack -> packToDelete = pack }
                 )
             }
         }
@@ -384,42 +582,146 @@ fun HistoryScreen(historyItems: List<TranslationHistoryItem>) {
 fun SettingsScreen(
     fontScale: Float, onFontScaleChange: (Float) -> Unit,
     opacity: Float, onOpacityChange: (Float) -> Unit,
-    selectedColor: String, onColorChange: (String) -> Unit
+    selectedColor: String, onColorChange: (String) -> Unit,
+    languagePacks: List<LanguagePackUiItem> = emptyList(),
+    onDownloadLanguage: (LanguagePackUiItem) -> Unit = {},
+    onDeleteLanguage: (LanguagePackUiItem) -> Unit = {}
 ) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(16.dp)
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Overlay Ayarları", fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 24.dp))
+        item {
+            Text(
+                "Overlay Ayarları",
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
 
-        Text("Yazı Ölçeği: ${"%.1f".format(fontScale)}x")
-        Slider(value = fontScale, onValueChange = onFontScaleChange, valueRange = 0.5f..2.0f)
+            Text("Yazı Ölçeği: ${"%.1f".format(fontScale)}x")
+            Slider(value = fontScale, onValueChange = onFontScaleChange, valueRange = 0.5f..2.0f)
 
-        Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-        Text("Saydamlık: ${"%.1f".format(opacity)}")
-        Slider(value = opacity, onValueChange = onOpacityChange, valueRange = 0.1f..1.0f)
+            Text("Saydamlık: ${"%.1f".format(opacity)}")
+            Slider(value = opacity, onValueChange = onOpacityChange, valueRange = 0.1f..1.0f)
 
-        Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-        Text("Arka Plan Rengi", modifier = Modifier.padding(bottom = 8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Açık", "Koyu", "Mavi").forEach { color ->
-                FilterChip(
-                    selected = selectedColor == color,
-                    onClick = { onColorChange(color) },
-                    label = { Text(color) }
+            Text("Arka Plan Rengi", modifier = Modifier.padding(bottom = 8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Açık", "Koyu", "Mavi").forEach { color ->
+                    FilterChip(
+                        selected = selectedColor == color,
+                        onClick = { onColorChange(color) },
+                        label = { Text(color) }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Ayarlar servise yalnızca başlatma anında geçtiği için kullanıcı bilgilendirilir.
+            Text(
+                text = "Değişiklikler, çeviriyi durdurup yeniden başlattığınızda uygulanır.",
+                fontSize = 12.sp,
+                color = Color.Gray
+            )
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Çevrimdışı Dil Paketleri",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "İndirilen modeller cihazda saklanır; çeviri internet olmadan çalışır.",
+                fontSize = 12.sp,
+                color = Color.Gray
+            )
+        }
+
+        items(languagePacks, key = { it.languageCode }) { pack ->
+            LanguagePackCard(
+                pack = pack,
+                onDownload = { onDownloadLanguage(pack) },
+                onDelete = { onDeleteLanguage(pack) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun LanguagePackCard(
+    pack: LanguagePackUiItem,
+    onDownload: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = pack.languageLabel, fontWeight = FontWeight.Bold)
+
+                    val status = when {
+                        pack.isBuiltIn -> "Cihazda yerleşik"
+                        pack.isDownloading -> pack.progressPercent?.let { percent ->
+                            "İndiriliyor... %$percent"
+                        } ?: "İndiriliyor..."
+                        pack.isDownloaded -> "Cihazda kurulu"
+                        else -> "İndirilmedi"
+                    }
+                    Text(text = status, fontSize = 12.sp, color = Color.Gray)
+                }
+
+                when {
+                    // İngilizce gömülü gelir; indirilemez ve silinemez.
+                    pack.isBuiltIn -> Unit
+                    pack.isDownloaded -> OutlinedButton(onClick = onDelete) {
+                        Text("Sil")
+                    }
+                    pack.isDownloading -> Unit
+                    else -> Button(onClick = onDownload) {
+                        Text("İndir")
+                    }
+                }
+            }
+
+            if (pack.isDownloading) {
+                Spacer(modifier = Modifier.height(8.dp))
+                val percent = pack.progressPercent
+                if (percent != null) {
+                    LinearProgressIndicator(
+                        progress = { percent.coerceIn(0, 100) / 100f },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    // İndirme yüzdesi henüz bilinmiyor; belirsiz gösterge.
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+
+            pack.errorMessage?.let { message ->
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = message,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.error
                 )
             }
         }
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        // Ayarlar servise yalnızca başlatma anında geçtiği için kullanıcı bilgilendirilir.
-        Text(
-            text = "Değişiklikler, çeviriyi durdurup yeniden başlattığınızda uygulanır.",
-            fontSize = 12.sp,
-            color = Color.Gray
-        )
     }
 }
 

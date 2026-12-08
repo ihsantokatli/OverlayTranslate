@@ -65,7 +65,7 @@ class OcrManager : AutoCloseable {
         setScript(scriptForLanguage(languageCode))
     }
 
-    /** Dil kodunu OCR script'ine çevirir. Desteklenmeyenler (örn. Kiril/Rusça) Latin'e düşer. */
+    /** Dil kodunu OCR script'ine çevirir. Desteklenmeyenler (örn. Kiril alfabesi) Latin'e düşer. */
     private fun scriptForLanguage(languageCode: String): OcrScript = when (languageCode) {
         "ko" -> OcrScript.KOREAN // TranslateLanguage.KOREAN
         "ja" -> OcrScript.JAPANESE // TranslateLanguage.JAPANESE
