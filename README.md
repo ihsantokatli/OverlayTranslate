@@ -42,10 +42,10 @@ tanır, ML Kit On-Device Translation ile çevirir ve sonucu diğer uygulamaları
 | İspanyolca | ✅ | ✅ |
 | Korece | ✅ | ✅ |
 | Japonca | ✅ | ✅ |
-| Rusça | ❌ (OCR desteği yok) | ✅ |
 
 Kaynak dil için Latin, Kore (Hangul) ve Japon (Kanji/Hiragana/Katakana)
-OCR modelleri kullanılır. Rusça yalnızca hedef dil olarak seçilebilir.
+OCR modelleri kullanılır. Çeviri modelleri Ayarlar ekranından indirilebilir,
+indirme durumu ve yüzdesi gösterilir, indirilen modeller silinebilir.
 
 ---
 
